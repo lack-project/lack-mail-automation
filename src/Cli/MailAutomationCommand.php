@@ -22,6 +22,7 @@ final class MailAutomationCommand
      * @param bool $dryRun Analyze/select without persistent state or mail actions.
      * @param string|null $mailId Optional phore/mail-client message reference.
      * @param string $bootstrap Bootstrap file returning MailAutomation.
+     * @param bool $singleRun Process only the next unblocked message.
      *
      * @example vendor/bin/lack-mail-automation run --dry-run
      * @example vendor/bin/lack-mail-automation run --mail-id '<id>'
@@ -35,10 +36,12 @@ final class MailAutomationCommand
         ?string $mailId = null,
         #[CliParameter('bootstrap', 'Bootstrap file returning MailAutomation')]
         string $bootstrap = 'automail/bootstrap.php',
+        #[CliParameter('single-run', 'Process only the next unblocked message')]
+        bool $singleRun = false,
     ): void {
         $automation = $this->loadBootstrap($bootstrap);
         $report = $mailId === null
-            ? $automation->run(dryRun: $dryRun)
+            ? $automation->run(dryRun: $dryRun, singleRun: $singleRun)
             : $automation->runMail($mailId, dryRun: $dryRun);
 
         $message = sprintf(

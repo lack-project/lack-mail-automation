@@ -427,6 +427,9 @@ final class MailAutomation
      *
      * @param bool $processExistingOutgoing Process initial Sent baseline actions.
      * @param bool $dryRun Disable persistent side effects.
+     * @param bool $singleRun Stop after the next unblocked message in the normal
+     *     folder order, including unmatched messages. Sent history indexing
+     *     without automation does not consume this limit.
      * @return RunReport Aggregated processing result.
      *
      * @example $report = $automation->run(dryRun: true);
@@ -435,6 +438,7 @@ final class MailAutomation
     public function run(
         bool $processExistingOutgoing = false,
         bool $dryRun = false,
+        bool $singleRun = false,
     ): RunReport {
         $this->acquireRunLock();
 
@@ -455,13 +459,17 @@ final class MailAutomation
             }
 
             foreach ($folders as $folder) {
-                $this->drainFolder(
+                $finished = $this->drainFolder(
                     $folder,
                     $folder === $this->sentFolder,
                     $processExistingOutgoing,
                     $dryRun,
                     $report,
+                    $singleRun,
                 );
+                if ($singleRun && ($finished || !$report->successful())) {
+                    break;
+                }
             }
 
             $this->logger->debug(
@@ -581,20 +589,32 @@ final class MailAutomation
         $this->runLock = null;
     }
 
-    private function drainFolder(string $folder, bool $isSent, bool $processExistingOutgoing, bool $dryRun, RunReport $report): void
+    private function drainFolder(
+        string $folder,
+        bool $isSent,
+        bool $processExistingOutgoing,
+        bool $dryRun,
+        RunReport $report,
+        bool $singleRun = false,
+    ): bool
     {
         $log = $this->logger->scope('sync')->withContext(['folder' => $folder]);
         $cursor = $this->storage->cursor($folder);
         $baselineSent = $isSent && $cursor === null && !$processExistingOutgoing;
+        // Sent-Verlauf ohne Actions vollständig synchronisieren. Einzelne Events
+        // erlauben einen sicheren Cursor-Checkpoint nach genau einer Nachricht.
+        $singleMessagePage = $singleRun && !$baselineSent
+            && (!$isSent || $this->rulesFor($folder) !== []);
         $log->debug('Start folder sync with cursor {}', [$cursor]);
         do {
+            $stopAfterPage = false;
             try {
-                $changes = $this->client->syncFolder($folder, $cursor, 100);
+                $changes = $this->client->syncFolder($folder, $cursor, $singleMessagePage ? 1 : 100);
                 $log->debug('Fetched {} added messages and {} flag changes', [count($changes->added), count($changes->flagsChanged)]);
             } catch (\Throwable $error) {
                 $log->error('Folder sync failed: {}', [$error->getMessage(), 'exception' => $error]);
                 $report->addError($folder, null, $error);
-                return;
+                return false;
             }
 
             $messages = $changes->added;
@@ -603,14 +623,14 @@ final class MailAutomation
                 catch (\Throwable $error) {
                     $log->error('Loading changed message failed: {}', [$error->getMessage(), 'exception' => $error]);
                     $report->addError($folder, null, $error);
-                    return;
+                    return false;
                 }
             }
 
             foreach ($messages as $mail) {
                 if ($mail->messageId() !== null && isset($this->deferred[$mail->messageId()])) {
                     $log->debug('Stop folder sync for deferred message {}', [$mail->messageId()]);
-                    return;
+                    return false;
                 }
                 $direction = $isSent ? 'outgoing' : 'incoming';
                 try {
@@ -635,11 +655,14 @@ final class MailAutomation
                             } catch (\Throwable $error) {
                                 $log->error('Marking baseline sent message failed: {}', [$error->getMessage(), 'exception' => $error]);
                                 $report->addError($folder,$mail->messageId(),$error);
-                                return;
+                                return false;
                             }
                         }
                         $report->skipped++;
                         continue;
+                    }
+                    if ($singleMessagePage && $this->blockingFlag($mail) === null) {
+                        $stopAfterPage = true;
                     }
                     $this->processMessage($mail, $folder, $direction, $dryRun, $report, $mailContent);
                 } catch (\Throwable $error) {
@@ -664,7 +687,7 @@ final class MailAutomation
                         }
                     }
                     $report->addError($folder, $mail->messageId(), $messageError);
-                    return;
+                    return false;
                 }
             }
 
@@ -673,7 +696,11 @@ final class MailAutomation
                 $log->debug('Saved folder cursor {}', [$changes->nextCursor]);
             }
             $cursor = $changes->nextCursor;
+            if ($stopAfterPage) {
+                return true;
+            }
         } while ($changes->hasMore);
+        return false;
     }
 
     private function indexSent(Email $mail, string $folder, RunReport $report): void

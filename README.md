@@ -29,7 +29,12 @@ analysis and action discovery.
 |---|---|
 | `vendor/bin/lack-mail-automation run` | Scan Sent, Inbox, then additional action folders |
 | `vendor/bin/lack-mail-automation run --dry-run` | Analyze/select without executing handlers or delivery |
+| `vendor/bin/lack-mail-automation run --single-run` | Process only the next unblocked message, then stop |
 | `vendor/bin/lack-mail-automation run --mail-id '<id>'` | Retry one message without advancing a folder cursor |
+
+Combine `--single-run` with `--dry-run` to preview one message. Sent history
+indexing without automation still runs first; an unmatched message counts as
+one attempt. A normal single run saves its cursor before stopping.
 
 Override the default bootstrap with `--bootstrap`.
 
