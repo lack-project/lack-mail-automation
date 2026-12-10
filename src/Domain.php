@@ -338,6 +338,9 @@ final class MailContext
     public readonly MailThread $thread;
     /** @var array<string,Contact|null> */
     public array $recipientContacts = [];
+    /** Semantic routing result, also available when dry-run returns pass(). */
+    public ?string $selectedAction = null;
+    public bool $routingEvaluated = false;
     private TagBag $tagBag;
 
     public function __construct(

@@ -2,6 +2,8 @@
 declare(strict_types=1);
 namespace Lack\MailAutomation\Test;
 
+use Lack\MailAutomation\Analysis\HarnessLogAdapter;
+use Lack\MailAutomation\Cli\MailConsoleFormat;
 use Lack\MailAutomation\ContactResolutionStatus;
 use Lack\MailAutomation\DraftSender;
 use Lack\MailAutomation\Folder;
@@ -10,6 +12,10 @@ use Lack\MailAutomation\MailActions;
 use Lack\MailAutomation\MailAutomation;
 use Lack\MailAutomation\MailContext;
 use PDO;
+use Phore\AiHarness\Logging\LogEvent;
+use Phore\Log\Driver\PhoreConsoleLoggerDriver;
+use Phore\Log\LogLevelEnum;
+use Phore\Log\PhoreLogger;
 use Phore\MailClient\Email;
 use Phore\MailClient\Internal\SyncTransport;
 use Phore\MailClient\MailClient;
@@ -119,6 +125,9 @@ final class MailAutomationTest extends TestCase
         $report = $automation->run(dryRun: true, singleRun: true);
         self::assertTrue($report->successful());
         self::assertSame(0, $report->processed);
+        self::assertSame(1, $report->attempted);
+        self::assertSame(1, $report->unmatched);
+        self::assertSame(0, $report->draftsCreated);
         self::assertSame(['<dry-1@example.org>'], $seen);
         self::assertNull($automation->storage()->cursor('INBOX'));
         self::assertSame([], $transport->messages['INBOX'][1]);
@@ -132,6 +141,88 @@ final class MailAutomationTest extends TestCase
             '<dry-1@example.org>', '<dry-1@example.org>',
             '<dry-1@example.org>', '<dry-2@example.org>',
         ], $seen);
+    }
+
+    public function testConsoleLogGroupsMessagesAndOmitsRepeatedTechnicalContext(): void
+    {
+        $path = tempnam(sys_get_temp_dir(), 'lack-log-');
+        self::assertIsString($path);
+        try {
+            $driver = new PhoreConsoleLoggerDriver($path, false);
+            $driver->setFormatter(new MailConsoleFormat());
+            $driver->setMinSeverity(LogLevelEnum::INFO);
+            $logger = new PhoreLogger($driver);
+            $transport = new TestSyncTransport();
+            $client = new MailClient($transport, 'test-account', from: 'me@example.org');
+            $automation = new MailAutomation($client, new PDO('sqlite::memory:'), logger: $logger);
+            foreach ([1, 2] as $uid) {
+                $transport->addMessage('INBOX', $uid, $this->headers(
+                    from: 'customer@example.org',
+                    to: 'me@example.org',
+                    messageId: 'message-' . $uid . '@example.org',
+                ));
+            }
+            $automation->register(
+                Folder::Inbox,
+                static fn (Email $mail, MailContext $context): bool => $mail->messageId() === '<message-1@example.org>',
+                static fn (Email $mail, MailContext $context): MailAction => MailActions::schedule()->sendReply('Draft answer'),
+                automationId: 'draft-reply',
+            );
+
+            $report = $automation->run();
+            $output = file_get_contents($path);
+            self::assertIsString($output);
+            self::assertTrue($report->successful());
+            self::assertSame(2, $report->attempted);
+            self::assertSame(1, $report->draftsCreated);
+            self::assertSame(1, $report->unmatched);
+            self::assertStringContainsString('MAIL #001 | INBOX', $output);
+            self::assertStringContainsString('MAIL #002 | INBOX', $output);
+            self::assertStringContainsString('From:    customer@example.org', $output);
+            self::assertStringContainsString('Subject: Test message-1@example.org', $output);
+            self::assertStringContainsString('Routing    draft-reply', $output);
+            self::assertStringContainsString('Action     Draft saved', $output);
+            self::assertStringContainsString('RESULT  DRAFT CREATED', $output);
+            self::assertStringContainsString('RESULT  NO MATCH', $output);
+            self::assertLessThan(strpos($output, 'MAIL #002'), strpos($output, 'RESULT  DRAFT CREATED'));
+            self::assertStringNotContainsString('messageId=', $output);
+            self::assertStringNotContainsString('automationId=', $output);
+            self::assertStringNotContainsString('<message-1@example.org>', $output);
+            self::assertStringNotContainsString('Evaluate automation', $output);
+        } finally {
+            unlink($path);
+        }
+    }
+
+    public function testHarnessAdapterLogsMetadataWithoutArgumentsOrGeneratedText(): void
+    {
+        $path = tempnam(sys_get_temp_dir(), 'lack-ai-log-');
+        self::assertIsString($path);
+        try {
+            $driver = new PhoreConsoleLoggerDriver($path, false);
+            $driver->setFormatter(new MailConsoleFormat());
+            $driver->setMinSeverity(LogLevelEnum::INFO);
+            $log = (new PhoreLogger($driver))->scope('mailAutomation')->scope('message')->scope('ai');
+            $adapter = new HarnessLogAdapter($log);
+            $adapter->log(new LogEvent('test-model', 'skill_loaded', context: [
+                'entries' => [
+                    ['skill' => 'dossier-erstellen', 'status' => 'ok'],
+                ],
+                'status' => 'ok',
+            ]));
+            $adapter->log(new LogEvent('test-model', 'tool_start', context: [
+                'tool' => 'render_dossier',
+                'args' => ['private' => 'confidential tool input'],
+            ]));
+            $adapter->log(new LogEvent('test-model', 'text_delta', message: 'confidential generated text'));
+            $output = file_get_contents($path);
+            self::assertIsString($output);
+            self::assertStringContainsString('Skill      dossier-erstellen', $output);
+            self::assertStringContainsString('Tool       render_dossier', $output);
+            self::assertStringNotContainsString('confidential', $output);
+        } finally {
+            unlink($path);
+        }
     }
 
     public function testProcessingErrorContainsOperationAndMessageContext(): void

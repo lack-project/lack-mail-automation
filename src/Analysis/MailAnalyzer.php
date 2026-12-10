@@ -104,6 +104,22 @@ final class MailAnalyzer
         ], JSON_THROW_ON_ERROR));
     }
 
+    /**
+     * Bind default Harness diagnostics to the current message. Explicit
+     * debug_log configuration always wins; the shared analyzer is unchanged.
+     * @example $analyzer->withDefaultLogger($logger)->analyze($mail, $client, $storage, 'incoming');
+     * @see HarnessLogAdapter
+     */
+    public function withDefaultLogger(\Phore\Log\PhoreLogger $logger): self
+    {
+        if (array_key_exists('debug_log', $this->aiOptions)) {
+            return $this;
+        }
+        $analyzer = clone $this;
+        $analyzer->aiOptions['debug_log'] = new HarnessLogAdapter($logger->scope('ai'));
+        return $analyzer;
+    }
+
     public function analyze(
         Email $mail,
         MailClient $client,

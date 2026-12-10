@@ -193,6 +193,11 @@ final class RunReport
     public int $processed = 0;
     public int $skipped = 0;
     public int $indexedSent = 0;
+    public int $attempted = 0;
+    public int $previewed = 0;
+    public int $unmatched = 0;
+    public int $actionRequired = 0;
+    public int $draftsCreated = 0;
     /** @var list<RunError> */
     private array $errors = [];
 
