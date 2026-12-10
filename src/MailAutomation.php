@@ -784,6 +784,10 @@ final class MailAutomation
         foreach ($actions->items() as $item) {
             $logger->debug('Execute action {}', [$item['type']]);
             switch ($item['type']) {
+                case 'persistConversationState':
+                    [$scope, $key, $value] = $item['args'];
+                    $scope->set($key, $value);
+                    break;
                 case 'addFlag':
                     $current = $this->client->addFlag($current,$item['args'][0]);
                     break;

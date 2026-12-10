@@ -101,6 +101,7 @@ final readonly class AiMailDraft extends AiMail
             id: $generatedId,
             aliases: array_values(array_unique(['draft', ...$aliases])),
             instructions: $instructions,
+            accountId: $source->accountId,
         );
     }
 
