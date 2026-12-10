@@ -13,6 +13,7 @@ use Phore\AiHarness\Client\AiRequestException;
 use Phore\AiHarness\FileSystem\AiFileSystem;
 use Phore\AiHarness\FileSystem\FileSystemPolicy;
 use Phore\AiHarness\PromptType\DeveloperPrompt;
+use Phore\AiHarness\PromptType\FilePrompt;
 use Phore\AiHarness\ResumeOptions;
 use Phore\AiHarness\ToolType\CallbackTool;
 use ReflectionClass;
@@ -138,7 +139,16 @@ abstract class MailAgentAction
 
         // Die aktuellen Quellen werden pro Turn übergeben, nicht in den
         // stabilen Setup-Hash aufgenommen. So bleibt der Cursor fortsetzbar.
+        $seed = $mail->recipientScope($config->id, $recipient)->get('seed');
+        $seedSources = $seed === null ? [] : [new FilePrompt(
+            'case-seed.json',
+            json_encode($seed, JSON_THROW_ON_ERROR),
+            'application/json',
+            alias: 'case-seed',
+            allowInstructions: false,
+        )];
         $prompts = [
+            ...$seedSources,
             ...$mail->agentSources(),
             'Handle the current incoming message. Inspect actual history and attachments '
             . 'as needed, including any human-edited Sent copies. '

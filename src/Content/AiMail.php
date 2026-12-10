@@ -147,6 +147,7 @@ readonly class AiMail extends AiContent
         ?string $id = null,
         array $aliases = [],
         string $instructions = '',
+        protected ?string $accountId = null,
     ) {
         $this->subject = $metadata->subject;
         $this->date = $metadata->date;
@@ -255,6 +256,26 @@ readonly class AiMail extends AiContent
     public function scopeFor(string $id): ConversationScope
     {
         return new ConversationScope($id, $this->scopeStore);
+    }
+
+    /**
+     * Account- and recipient-scoped job metadata, e.g. a lead seed before
+     * the first applicant message establishes a mail thread.
+     * @throws \LogicException If the source was not analyzed in a mailbox.
+     * @example $mail->recipientScope('application', 'lead@example.org')->get('seed');
+     * @see self::scopeFor()
+     */
+    public function recipientScope(string $jobId, string $recipient): ConversationScope
+    {
+        $recipient = strtolower(trim($recipient));
+        if ($this->accountId === null || trim($jobId) === ''
+            || !filter_var($recipient, FILTER_VALIDATE_EMAIL)) {
+            throw new \LogicException('Recipient scope requires an analyzed account, job ID and valid recipient.');
+        }
+        return $this->scopeFor(hash(
+            'sha256',
+            $this->accountId . "\0mail-agent-recipient\0" . $jobId . "\0" . $recipient,
+        ));
     }
 
     /**
@@ -494,6 +515,7 @@ readonly class AiMail extends AiContent
             id: $id,
             aliases: $this->getAliases(),
             instructions: $this->getInstructions(),
+            accountId: $this->accountId,
         );
     }
 

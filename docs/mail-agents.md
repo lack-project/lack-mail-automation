@@ -54,3 +54,8 @@ A successful draft save commits the turn. Ambiguous failures between draft
 save and state commit leave a reservation and require manual reconciliation
 before retrying, rather than automatically creating duplicate drafts.
 New unrelated threads are not silently joined to existing cases.
+
+An initial lead action can save verified recipient-specific facts in
+AiMail::recipientScope($jobId, $recipient) under the key 'seed', using
+persistConversationState() after the initial draft save. The dialog agent
+loads only the seed scoped to its own account, job and verified sender.

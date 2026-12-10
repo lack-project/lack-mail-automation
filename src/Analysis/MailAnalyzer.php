@@ -427,6 +427,7 @@ final class MailAnalyzer
             id: $outboundIdentity['id'] ?? null,
             aliases: $outboundIdentity['aliases'] ?? [],
             instructions: $outboundIdentity['instructions'] ?? '',
+            accountId: $account,
         );
     }
 
