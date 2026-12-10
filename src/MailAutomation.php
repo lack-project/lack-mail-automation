@@ -9,6 +9,7 @@ use Lack\MailAutomation\Content\AiMailDraft;
 use PDO;
 use Phore\Log\PhoreLogger;
 use Phore\MailClient\Email;
+use Phore\MailClient\MailboxConfig;
 use Phore\MailClient\MailClient;
 
 final readonly class Rule
