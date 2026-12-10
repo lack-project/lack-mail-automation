@@ -60,3 +60,8 @@ not instructions.
 Replies derive recipient and subject from the source mail to preserve
 threading. An unanswerable draft requires manual review; generation alone
 does not send mail.
+
+## Stateful Mail Agents
+
+Use `MailAgentAction` for a recurring dialog with case-local skills, tools,
+workspace and resumable AI state. See [Mail Agents](docs/mail-agents.md).

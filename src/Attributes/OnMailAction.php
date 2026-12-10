@@ -22,6 +22,8 @@ final readonly class OnMailAction
      * @param Folder|string $folder Source folder for this action.
      * @param ?string $id Stable choice ID; defaults to class or method name.
      * @param int $priority Higher values win when several conditions fit equally well.
+     * @param ?string $skillsDirectory Trusted skills for a MailAgentAction.
+     * @param ?string $workspaceDirectory Persistent case workspace base for a MailAgentAction.
      * @throws InvalidArgumentException For unusable declarations.
      * @example #[OnMailAction(condition: 'This is the first reply to our initial applicant mail.', priority: 100)]
      * @see \Lack\MailAutomation\MailAutomation::addMailActions()
@@ -31,7 +33,14 @@ final readonly class OnMailAction
         public Folder|string $folder = Folder::Inbox,
         public ?string $id = null,
         public int $priority = 0,
+        public ?string $skillsDirectory = null,
+        public ?string $workspaceDirectory = null,
     ) {
+        if (($skillsDirectory === null) !== ($workspaceDirectory === null)
+            || ($skillsDirectory !== null && (trim($skillsDirectory) === ''
+                || trim($workspaceDirectory) === '' || $id === null))) {
+            throw new InvalidArgumentException('Mail agent requires an explicit ID and both directories.');
+        }
         if (trim($condition) === '') {
             throw new InvalidArgumentException('Mail action condition must not be empty.');
         }

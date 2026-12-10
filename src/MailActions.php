@@ -158,6 +158,15 @@ final class ScheduledMailActions implements MailAction
         return $this->queue('saveAiMailDraft', [$draft]);
     }
 
+    /** Persist scoped state after earlier scheduled mailbox actions succeed. */
+    public function persistConversationState(
+        \Lack\MailAutomation\Analysis\ConversationScope $scope,
+        string $key,
+        mixed $value,
+    ): self {
+        return $this->queue('persistConversationState', [$scope, $key, $value]);
+    }
+
     public function sendReply(string $markdown, array $attachments = []): self
     {
         foreach ($attachments as $attachment) {

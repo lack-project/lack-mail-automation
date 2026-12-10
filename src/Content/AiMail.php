@@ -497,6 +497,38 @@ readonly class AiMail extends AiContent
         );
     }
 
+    /**
+     * Build an independent agent context using the mailbox AI configuration.
+     * Keep mail data out of prepared prompts so exported state can be resumed.
+     * @example $context = $mail->newAgentContext([$developerPrompt]);
+     * @see AiContext::importState()
+     */
+    public function newAgentContext(array $prepared): AiContext
+    {
+        return new AiContext(prompts: $prepared, options: $this->aiOptions);
+    }
+
+    /**
+     * Current message and actual observed history index as per-turn sources.
+     * Full historic bodies and attachments are available via case tools.
+     * @return list<PromptType>
+     * @example $context->task([...$mail->agentSources(), 'Process current mail.']);
+     * @see self::conversationSummary()
+     */
+    public function agentSources(): array
+    {
+        return [
+            $this->toPromptType(),
+            new FilePrompt(
+                'conversation-summary.json',
+                json_encode($this->conversationSummary(), JSON_THROW_ON_ERROR),
+                'application/json',
+                alias: 'conversation',
+                allowInstructions: false,
+            ),
+        ];
+    }
+
     /** @return list<AiContent> */
     private function contextSources(): array
     {
