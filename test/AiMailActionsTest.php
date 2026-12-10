@@ -10,6 +10,7 @@ use Lack\MailAutomation\Analysis\ConversationFileInfo;
 use Lack\MailAutomation\Analysis\ConversationScope;
 use Lack\MailAutomation\Analysis\ConversationStore;
 use Lack\MailAutomation\Analysis\MailActionMatcher;
+use Lack\MailAutomation\Analysis\MailAnalyzer;
 use Lack\MailAutomation\Attributes\OnMailAction;
 use Lack\MailAutomation\Content\AiMail;
 use Lack\MailAutomation\Content\AiMailDraft;
@@ -98,6 +99,29 @@ final class AiMailActionsTest extends TestCase
         $matcher = new MailActionMatcher(new AiConditionAction());
 
         self::assertSame([Folder::Inbox], $matcher->folders());
+    }
+
+    public function testCurrentHarnessRuntimeOptionsAreAccepted(): void
+    {
+        $options = [
+            'model' => 'gpt-5.4-mini',
+            'max_output_tokens' => 4096,
+            'max_callback_rounds' => 4,
+            'compaction_threshold' => 100_000,
+        ];
+
+        $analyzer = new MailAnalyzer(aiOptions: $options);
+        $matcher = new MailActionMatcher(new AiConditionAction(), aiOptions: $options);
+
+        self::assertInstanceOf(MailAnalyzer::class, $analyzer);
+        self::assertSame([Folder::Inbox], $matcher->folders());
+    }
+
+    public function testInvalidHarnessRuntimeOptionIsRejected(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+
+        new MailAnalyzer(aiOptions: ['max_output_tokens' => 0]);
     }
 
     public function testAiMailDraftIsAiMailAndSchedulesOnlyOnSend(): void

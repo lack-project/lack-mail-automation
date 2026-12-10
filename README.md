@@ -1,14 +1,11 @@
 # Lack Mail Automation
 
-AI-native mailbox automation on top of `phore/mail-client` and
-`phore/ai-harness`.
-
-The normal application surface is one `MailAutomation` object. Connection,
-storage, locking, Sent/Inbox synchronization, automation flags, analysis and
-action discovery belong to the library rather than to application `run.php`
-files.
+AI-native mailbox automation using `phore/mail-client` and
+`phore/ai-harness` (`dev-main`, GPT-5.4 or newer).
 
 ## Bootstrap
+
+Return one `MailAutomation` instance from `automail/bootstrap.php`:
 
 ```php
 <?php
@@ -16,59 +13,50 @@ files.
 use Lack\MailAutomation\MailAutomation;
 use Lack\MailAutomation\MailAutomationConfig;
 
-return MailAutomation::fromConfig(
-    new MailAutomationConfig(
-        mailbox: dirname(__DIR__) . '/mailclient.yaml',
-        actionsDirectory: __DIR__ . '/actions',
-    ),
-);
+return MailAutomation::fromConfig(new MailAutomationConfig(
+    mailbox: dirname(__DIR__) . '/mailclient.yaml',
+    actionsDirectory: __DIR__ . '/actions',
+));
 ```
 
-Mailbox folders and the `processed`, `error` and `actionRequired` flags are
-configured in the existing `phore/mail-client` mailbox YAML/JSON.
+Configure folders and the `processed`, `error` and `actionRequired` flags in
+the mailbox YAML/JSON. The library owns connection, storage, locking, sync,
+analysis and action discovery.
 
 ## CLI
 
-The package installs `vendor/bin/lack-mail-automation`:
+| Command | Effect |
+|---|---|
+| `vendor/bin/lack-mail-automation run` | Scan Sent, Inbox, then additional action folders |
+| `vendor/bin/lack-mail-automation run --dry-run` | Analyze/select without executing handlers or delivery |
+| `vendor/bin/lack-mail-automation run --mail-id '<id>'` | Retry one message without advancing a folder cursor |
 
-```bash
-vendor/bin/lack-mail-automation run
-vendor/bin/lack-mail-automation run --dry-run
-vendor/bin/lack-mail-automation run --mail-id '<mail-client-id>'
-```
-
-The default bootstrap is `automail/bootstrap.php`; use `--bootstrap` only
-when the application keeps it elsewhere.
-
-A normal run observes Sent before Inbox, then any additional folders required
-by registered actions. The process lock, cursor handling and status flags are
-internal. `--mail-id` explicitly retries one message without advancing a
-folder cursor.
+Override the default bootstrap with `--bootstrap`.
 
 ## Actions
 
-Actions are discovered recursively from `actionsDirectory`:
+Register public methods or invokable classes using `#[OnMailAction]`.
+The condition defines the complete semantic rule; higher priority breaks ties
+between equally valid matches. Unmatched or ambiguous mail is not routed.
 
-```php
-#[OnMailAction(
-    condition: 'This is the first applicant reply and required CV data is missing.',
-    priority: 100,
-)]
-final class RequestCvDetailsAction
-{
-    public function __invoke(AiMail $mail): MailAction
-    {
-        return $mail->ai_reply(
-            new PromptFile(__DIR__ . '/request-details.md'),
-        )->send();
-    }
-}
-```
+- [Bootstrap](examples/01-bootstrap.php)
+- [Initial contact](examples/actions/InitialContactAction.php)
+- [Reply requesting missing CV data](examples/actions/ReplyAction.php)
+- [Application flow and AI options](docs/direct-mail-actions.md)
 
-Higher numeric `priority` only resolves overlap between otherwise matching
-conditions.
+## AI content
 
-Generated outbound content is `AiMailDraft extends AiMail`. Drafts provide
-`setRecipient()`, `setSubject()`, `setText()`, `attach()`, `draft()`
-and `send()`; Reply recipients/subjects remain derived from their source mail
-to preserve threading.
+`AiMail` extends Harness `AiContent`: use `ai_text()`, `ai_struct()`,
+`ai_choice()` or `ai_query_content()` on the bound conversation. Use
+`PromptFile` for trusted application prompts; mail and attachments are data,
+not instructions.
+
+| Method | Result |
+|---|---|
+| `ai_mail()`, `ai_reply()`, `ai_forward()` | Generate an `AiMailDraft` |
+| `setRecipient()`, `setSubject()`, `setText()`, `attach()` | Return an updated draft |
+| `draft()`, `send()` | Schedule saving or delivery |
+
+Replies derive recipient and subject from the source mail to preserve
+threading. An unanswerable draft requires manual review; generation alone
+does not send mail.
