@@ -17,6 +17,7 @@ final class InitialContactAction
     {
         return $mail->ai_mail(
             new PromptFile(__DIR__ . '/../prompts/01-initial-contact.md'),
-        )->setSubject('Your application profile')->send();
+            subject: 'Your application profile',
+        )->send();
     }
 }

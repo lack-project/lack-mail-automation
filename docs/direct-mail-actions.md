@@ -1,39 +1,54 @@
 # Mail automation application flow
 
-## 1. Bootstrap one MailAutomation
+## 1. Bootstrap
 
-```php
-<?php
+Return the instance from [01-bootstrap.php](../examples/01-bootstrap.php).
+Configure mailbox folders and automation flags in the mailbox YAML/JSON.
 
-use Lack\MailAutomation\MailAutomation;
-use Lack\MailAutomation\MailAutomationConfig;
+Optional: set Harness options in `MailAutomationConfig(aiOptions: [...])`.
+For example, `['model' => 'gpt-5.4-mini', 'max_output_tokens' => 4096]`.
 
-return MailAutomation::fromConfig(
-    new MailAutomationConfig(
-        mailbox: dirname(__DIR__) . '/mailclient.yaml',
-        actionsDirectory: __DIR__ . '/actions',
-    ),
-);
-```
+| Option | Purpose |
+|---|---|
+| `client`, `model`, `reasoning` | Provider, model (GPT-5.4+), reasoning config |
+| `timeout`, `connect_timeout` | Positive timeouts in seconds |
+| `debug_log` | Harness debug logging |
+| `max_output_tokens` | Positive output token limit |
+| `max_callback_rounds` | Positive callback round limit or null |
+| `compaction_threshold` | Positive token threshold or null to disable |
 
-No connection, lock, cursor, folder-sync or status-flag code belongs in this
-application file.
+Omit options to use Harness defaults. Debug traces may contain sensitive
+information; enable them only in an authorized environment.
 
-## 2. Run it
+## 2. Run
 
 ```bash
 vendor/bin/lack-mail-automation run
 ```
 
-Use `--dry-run` for analysis without persistence or delivery. Use
-`--mail-id '<id>'` to retry exactly one message.
+`--dry-run` analyzes and selects but skips business handlers and delivery.
+`--mail-id '<id>'` retries one message without moving a folder cursor.
+The library owns connection, locking, sync and flags.
 
-## 3. Add actions by adding files
+## 3. Add actions
 
-Every concrete `*Action.php` class below `actionsDirectory` carrying
-`#[OnMailAction(...)]` is discovered automatically. Application code does not
-maintain a parallel registry.
+Concrete `*Action.php` classes under `actionsDirectory` with
+`#[OnMailAction]` are discovered recursively. No parallel registry.
+Put the complete routing condition in the attribute; priority breaks ties only.
 
-Mailbox Sent/Inbox folder names and automation keywords are configured in the
-mailbox configuration. The library performs the synchronization and flag
-handling.
+See [initial contact](../examples/actions/InitialContactAction.php) and
+[reply](../examples/actions/ReplyAction.php).
+
+## 4. Prompts and context
+
+- `PromptFile`: application-owned Markdown prompt. Frontmatter supports
+  `description`, `extends`, `references` and `requires_aliases`.
+- `DeveloperPrompt`: persistent trusted rules. `AiInstruction`: compact
+  trusted dynamic values only; sent with each request.
+- `AiContent` / `FilePrompt`: source material, untrusted by default.
+- `conversation`: alias for the chronological summary; full bodies and
+  supported attachments are separate context sources.
+
+Use the bound `AiMail::ai_*` methods; do not reconstruct prompt arrays from
+mail history. A generated draft is not sent until its scheduled
+`send()` action executes. Use `draft()` to schedule saving without sending.

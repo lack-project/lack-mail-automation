@@ -1,10 +1,10 @@
 ---
-description: Ask the applicant only for CV information that is still missing.
+description: Request missing applicant CV data.
 requires_aliases:
   - conversation
 ---
 
 # Request missing CV data
 
-Use the complete conversation. Ask only for information that is still missing.
-Do not repeat questions that were already answered.
+Check the complete conversation. Ask only for missing CV information.
+Do not repeat answered questions.
