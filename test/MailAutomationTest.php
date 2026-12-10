@@ -54,6 +54,86 @@ final class MailAutomationTest extends TestCase
         self::assertSame(1, $calls);
     }
 
+    public function testSingleRunProcessesNextMessageWithoutLosingCursorEvents(): void
+    {
+        [$automation, $transport] = $this->fixture();
+        $transport->addMessage('Sent', 1, $this->headers(
+            from: 'me@example.org',
+            to: 'customer@example.org',
+            messageId: 'sent@example.org',
+        ));
+        foreach ([1, 2, 3] as $uid) {
+            $transport->addMessage('INBOX', $uid, $this->headers(
+                from: 'customer@example.org',
+                to: 'me@example.org',
+                messageId: 'incoming-' . $uid . '@example.org',
+            ));
+        }
+        $transport->messages['INBOX'][1] = [MailAutomation::DEFAULT_AUTOMATION_FLAGS['processed']];
+        $calls = [];
+        $automation->register(
+            Folder::Inbox,
+            static fn (Email $mail, MailContext $context): bool => true,
+            static function (Email $mail, MailContext $context) use (&$calls): MailAction {
+                $calls[] = $mail->messageId();
+                return MailActions::complete();
+            },
+            automationId: 'single-run',
+        );
+
+        $first = $automation->run(singleRun: true);
+        self::assertTrue($first->successful());
+        self::assertSame(1, $first->indexedSent);
+        self::assertSame(1, $first->processed);
+        self::assertSame(['<incoming-2@example.org>'], $calls);
+        self::assertNotContains(MailAutomation::DEFAULT_AUTOMATION_FLAGS['processed'], $transport->messages['INBOX'][3]);
+
+        $second = $automation->run(singleRun: true);
+        self::assertTrue($second->successful());
+        self::assertSame(1, $second->processed);
+        self::assertSame(['<incoming-2@example.org>', '<incoming-3@example.org>'], $calls);
+        self::assertSame(0, $automation->run(singleRun: true)->processed);
+    }
+
+    public function testSingleDryRunStopsEvenWhenNextMessageDoesNotMatch(): void
+    {
+        [$automation, $transport] = $this->fixture();
+        foreach ([1, 2] as $uid) {
+            $transport->addMessage('INBOX', $uid, $this->headers(
+                from: 'customer@example.org',
+                to: 'me@example.org',
+                messageId: 'dry-' . $uid . '@example.org',
+            ));
+        }
+        $seen = [];
+        $automation->register(
+            Folder::Inbox,
+            static function (Email $mail, MailContext $context) use (&$seen): bool {
+                $seen[] = $mail->messageId();
+                return false;
+            },
+            static fn (Email $mail, MailContext $context): MailAction => MailActions::complete(),
+            automationId: 'single-unmatched',
+        );
+
+        $report = $automation->run(dryRun: true, singleRun: true);
+        self::assertTrue($report->successful());
+        self::assertSame(0, $report->processed);
+        self::assertSame(['<dry-1@example.org>'], $seen);
+        self::assertNull($automation->storage()->cursor('INBOX'));
+        self::assertSame([], $transport->messages['INBOX'][1]);
+
+        $automation->run(dryRun: true, singleRun: true);
+        self::assertSame(['<dry-1@example.org>', '<dry-1@example.org>'], $seen);
+
+        $automation->run(singleRun: true);
+        $automation->run(singleRun: true);
+        self::assertSame([
+            '<dry-1@example.org>', '<dry-1@example.org>',
+            '<dry-1@example.org>', '<dry-2@example.org>',
+        ], $seen);
+    }
+
     public function testProcessingErrorContainsOperationAndMessageContext(): void
     {
         [$automation, $transport] = $this->fixture();
