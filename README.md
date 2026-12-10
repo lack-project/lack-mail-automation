@@ -36,6 +36,14 @@ Combine `--single-run` with `--dry-run` to preview one message. Sent history
 indexing without automation still runs first; an unmatched message counts as
 one attempt. A normal single run saves its cursor before stopping.
 
+Console output is grouped by mail with a header, selected action, loaded
+skills, tool names, draft results and duration. Already blocked messages and
+Sent indexing without actions remain in sync diagnostics. `--debug` shows
+technical details and full message IDs. The CLI only changes console drivers;
+other structured log drivers retain the full context. Explicit Harness
+`debug_log` configuration takes precedence over the default log adapter.
+Dry-run previews routing, not actual skill or tool execution by business handlers.
+
 Override the default bootstrap with `--bootstrap`.
 
 ## Actions

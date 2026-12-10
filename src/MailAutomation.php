@@ -515,36 +515,47 @@ final class MailAutomation
             $folder = $outgoing ? $this->sentFolder : $this->inboxFolder;
             $direction = $outgoing ? 'outgoing' : 'incoming';
 
-            if ($outgoing) {
-                $this->indexSent($mail, $folder, $report);
-            }
-
-            $content = $this->mailAnalyzer?->analyze(
-                $mail,
-                $this->client,
-                $this->storage,
-                $direction,
-                persist: !$dryRun,
-            );
-
+            $started = hrtime(true);
+            $messageLog = $this->beginMessage($mail, $folder, $direction, $report);
+            $status = 'ERROR';
             try {
-                $this->processMessage(
-                    $mail,
-                    $folder,
-                    $direction,
-                    $dryRun,
-                    $report,
-                    $content,
-                    ignoreBlockingFlags: true,
-                );
-            } catch (\Throwable $error) {
-                if (!$dryRun) {
-                    $this->client->addFlag(
-                        $mail,
-                        $this->automationFlags['error'],
-                    );
+                if ($outgoing) {
+                    $this->indexSent($mail, $folder, $report);
                 }
-                $report->addError($folder, $mail->messageId(), $error);
+
+                $content = $this->mailAnalyzer?->withDefaultLogger($messageLog)->analyze(
+                    $mail,
+                    $this->client,
+                    $this->storage,
+                    $direction,
+                    persist: !$dryRun,
+                );
+
+                try {
+                    $status = $this->processMessage(
+                        $mail,
+                        $folder,
+                        $direction,
+                        $dryRun,
+                        $report,
+                        $content,
+                        ignoreBlockingFlags: true,
+                        messageLog: $messageLog,
+                    );
+                } catch (\Throwable $error) {
+                    $messageLog->error('Message processing failed: {}', [
+                        $error->getMessage(), 'exception' => $error,
+                    ]);
+                    if (!$dryRun) {
+                        $this->client->addFlag(
+                            $mail,
+                            $this->automationFlags['error'],
+                        );
+                    }
+                    $report->addError($folder, $mail->messageId(), $error);
+                }
+            } finally {
+                $this->finishMessage($messageLog, $status, $started);
             }
 
             return $report;
@@ -606,12 +617,18 @@ final class MailAutomation
         // erlauben einen sicheren Cursor-Checkpoint nach genau einer Nachricht.
         $singleMessagePage = $singleRun && !$baselineSent
             && (!$isSent || $this->rulesFor($folder) !== []);
+        $log->info('Sync       {}', [$folder]);
         $log->debug('Start folder sync with cursor {}', [$cursor]);
         do {
             $stopAfterPage = false;
             try {
                 $changes = $this->client->syncFolder($folder, $cursor, $singleMessagePage ? 1 : 100);
                 $log->debug('Fetched {} added messages and {} flag changes', [count($changes->added), count($changes->flagsChanged)]);
+                if (!$singleMessagePage) {
+                    $log->info('{}: {} new messages, {} flag changes', [
+                        $folder, count($changes->added), count($changes->flagsChanged),
+                    ]);
+                }
             } catch (\Throwable $error) {
                 $log->error('Folder sync failed: {}', [$error->getMessage(), 'exception' => $error]);
                 $report->addError($folder, null, $error);
@@ -634,6 +651,13 @@ final class MailAutomation
                     return false;
                 }
                 $direction = $isSent ? 'outgoing' : 'incoming';
+                $messageLog = null;
+                $started = hrtime(true);
+                $status = 'ERROR';
+                if (!$baselineSent && $this->blockingFlag($mail) === null
+                    && (!$isSent || $this->rulesFor($folder) !== [])) {
+                    $messageLog = $this->beginMessage($mail, $folder, $direction, $report);
+                }
                 try {
                     if ($isSent) { $this->indexSent($mail, $folder, $report); }
                     // Fehler/manuelle Sperren verhindern auch wiederholte AI-Aufrufe.
@@ -643,7 +667,11 @@ final class MailAutomation
                         continue;
                     }
                     // Auch Sent-Baseline und schon bearbeitete Mails liefern Verlaufskontext.
-                    $mailContent = $this->mailAnalyzer?->analyze($mail, $this->client, $this->storage, $direction, persist: !$dryRun);
+                    $analyzer = $this->mailAnalyzer;
+                    if ($messageLog !== null) {
+                        $analyzer = $analyzer?->withDefaultLogger($messageLog);
+                    }
+                    $mailContent = $analyzer?->analyze($mail, $this->client, $this->storage, $direction, persist: !$dryRun);
                     if ($baselineSent) {
                         if ($this->blockingFlag($mail) !== null) {
                             $report->skipped++;
@@ -665,7 +693,10 @@ final class MailAutomation
                     if ($singleMessagePage && $this->blockingFlag($mail) === null) {
                         $stopAfterPage = true;
                     }
-                    $this->processMessage($mail, $folder, $direction, $dryRun, $report, $mailContent);
+                    $status = $this->processMessage(
+                        $mail, $folder, $direction, $dryRun, $report, $mailContent,
+                        messageLog: $messageLog,
+                    );
                 } catch (\Throwable $error) {
                     $senders = array_map(static fn($address): string => $address->getAddress(), $mail->from());
                     $messageError = new \RuntimeException(sprintf(
@@ -678,7 +709,10 @@ final class MailAutomation
                         $mail->date()?->format(DATE_ATOM) ?? 'unknown',
                         $mail->subject(),
                     ), previous: $error);
-                    $log->error('{:full}', [$messageError->getMessage(), 'exception' => $messageError]);
+                    ($messageLog ?? $log)->error('Message processing failed: {}', [
+                        $error->getMessage(), 'exception' => $messageError,
+                        'messageId' => $mail->messageId() ?? $mail->id(),
+                    ]);
                     if (!$dryRun) {
                         try {
                             $this->client->addFlag($mail, $this->automationFlags['error']);
@@ -689,6 +723,10 @@ final class MailAutomation
                     }
                     $report->addError($folder, $mail->messageId(), $messageError);
                     return false;
+                } finally {
+                    if ($messageLog !== null) {
+                        $this->finishMessage($messageLog, $status, $started);
+                    }
                 }
             }
 
@@ -718,15 +756,55 @@ final class MailAutomation
         }
     }
 
-    private function processMessage(Email $mail, string $folder, string $direction, bool $dryRun, RunReport $report, ?Content\AiMail $mailContent = null, bool $ignoreBlockingFlags = false): void
+    private function beginMessage(Email $mail, string $folder, string $direction, RunReport $report): PhoreLogger
     {
+        $log = $this->logger->scope('message')->withContext([
+            'mailNumber' => ++$report->attempted,
+            'messageId' => $mail->messageId() ?? $mail->id() ?? 'unknown',
+            'folder' => $folder,
+            'direction' => $direction,
+        ]);
+        $log->info('MAIL #{mailNumber} | {folder} | {mailDate} | {from} | {subject}', [
+            'mailEvent' => 'start',
+            'mailDate' => $mail->date()?->format('d.m.Y H:i') ?? 'unknown date',
+            'from' => implode(', ', array_map(
+                static fn ($address): string => $address->getAddress(), $mail->from(),
+            )),
+            'subject' => $mail->subject(),
+        ]);
+        return $log;
+    }
+
+    private function finishMessage(PhoreLogger $log, string $status, int $started): void
+    {
+        $log->log($status === 'ERROR' ? 'error' : 'info', 'RESULT {status} | {duration:dec=2}s', [
+            'mailEvent' => 'end',
+            'status' => $status,
+            'duration' => (hrtime(true) - $started) / 1e9,
+        ]);
+    }
+
+    private function processMessage(
+        Email $mail,
+        string $folder,
+        string $direction,
+        bool $dryRun,
+        RunReport $report,
+        ?Content\AiMail $mailContent = null,
+        bool $ignoreBlockingFlags = false,
+        ?PhoreLogger $messageLog = null,
+    ): string
+    {
+        $visible = $messageLog !== null;
         $messageId = $mail->messageId() ?? $mail->id() ?? 'unknown';
-        $messageLog = $this->logger->scope('message')->withContext(['messageId' => $messageId, 'folder' => $folder, 'direction' => $direction]);
+        $messageLog ??= $this->logger->scope('message')->withContext([
+            'messageId' => $messageId, 'folder' => $folder, 'direction' => $direction,
+        ]);
         $blockingFlag = $this->blockingFlag($mail);
         if (!$ignoreBlockingFlags && $blockingFlag !== null) {
             $report->skipped++;
             $messageLog->debug('Skip message because blocking automation flag {} is set', [$blockingFlag]);
-            return;
+            return 'SKIPPED';
         }
 
         $messageLog->debug('Process message');
@@ -741,7 +819,7 @@ final class MailAutomation
             $contact = count($contacts) === 1 ? $contacts[0] : null;
             $resolution = new ContactResolution($contact === null ? ContactResolutionStatus::Unknown : ContactResolutionStatus::KnownAddress, $contact);
         }
-        $messageLog->debug('Contact resolution status {}', [$resolution->status->value]);
+        $messageLog->log($visible ? 'info' : 'debug', 'Contact    {}', [$resolution->status->value]);
 
         $context = new MailContext($mail,$folder,$direction,$resolution->contact,$resolution,$messageLog,$dryRun,$this->storage,$this->client,$mailContent);
         $rules = $this->rulesFor($folder);
@@ -749,6 +827,7 @@ final class MailAutomation
         $handled = false;
         $reprocess = false;
         $actionRequired = false;
+        $draftsBefore = $report->draftsCreated;
 
         foreach ($rules as $rule) {
             $context->logger = $messageLog->scope('automation')->withContext(['automationId' => $rule->id]);
@@ -773,18 +852,31 @@ final class MailAutomation
             }
             $handled = true;
             $context->logger->debug('Automation {} matched', [$rule->id]);
+            if (!$context->routingEvaluated) {
+                $context->logger->info('Routing    {}', [$rule->id]);
+            }
             if ($actions->isActionRequired()) {
                 $actionRequired = true;
             } elseif (!$dryRun && !$actions->isComplete()) {
-                [$final,$reprocess] = $this->executeActions($final,$actions,$context->logger->scope('actions'));
+                [$final,$reprocess] = $this->executeActions($final,$actions,$context->logger->scope('actions'),$report);
             }
             break;
         }
 
         if (!$handled) {
             $report->skipped++;
+            if ($dryRun && $context->selectedAction !== null) {
+                $report->previewed++;
+                return 'DRY RUN';
+            }
+            if ($visible) {
+                $report->unmatched++;
+                if (!$context->routingEvaluated) {
+                    $messageLog->info('Routing    No matching action');
+                }
+            }
             $messageLog->debug('Finished message processing without matching automation');
-            return;
+            return 'NO MATCH';
         }
         if (!$dryRun && $actionRequired) {
             $final = $this->client->addFlag($final, $this->automationFlags['actionRequired']);
@@ -795,6 +887,21 @@ final class MailAutomation
         $this->storage->recordHistory($resolution->contact?->id,$final,$direction,$folder);
         $report->processed++;
         $messageLog->debug('Finished message processing: handled={}, reprocess={}, actionRequired={}', [$handled, $reprocess, $actionRequired]);
+        if ($dryRun) {
+            $report->previewed++;
+            return 'DRY RUN';
+        }
+        if ($actionRequired) {
+            $report->actionRequired++;
+            if ($context->routingEvaluated && $context->selectedAction === null) {
+                $report->unmatched++;
+            }
+            return 'ACTION REQUIRED';
+        }
+        if ($reprocess) {
+            return 'REPROCESS';
+        }
+        return $report->draftsCreated > $draftsBefore ? 'DRAFT CREATED' : 'PROCESSED';
     }
 
     private function blockingFlag(Email $mail): ?string
@@ -805,7 +912,7 @@ final class MailAutomation
         return null;
     }
 
-    private function executeActions(Email $mail, MailAction $actions, PhoreLogger $logger): array
+    private function executeActions(Email $mail, MailAction $actions, PhoreLogger $logger, RunReport $report): array
     {
         $current = $mail;
         $reprocess = false;
@@ -829,9 +936,10 @@ final class MailAutomation
                     $outgoing = $this->buildAiMailDraft($current, $draft);
                     $this->rememberAiMailDraft($draft, $outgoing);
                     if ($item['type'] === 'saveAiMailDraft' || $this->sender === null) {
-                        $this->client->saveDraft($outgoing);
+                        $this->saveLoggedDraft($outgoing, $logger, $report);
                     } else {
                         $this->sender->send($outgoing);
+                        $logger->info('Action     Message sent');
                         if ($this->client->isAutomatic('answered')) {
                             $current = $this->client->markAnswered($current);
                         }
@@ -839,9 +947,10 @@ final class MailAutomation
                     break;
                 case 'sendMail':
                     if ($this->sender === null) {
-                        $this->client->saveDraft($item['args'][0]);
+                        $this->saveLoggedDraft($item['args'][0], $logger, $report);
                     } else {
                         $this->sender->send($item['args'][0]);
+                        $logger->info('Action     Message sent');
                         if ($this->client->isAutomatic('answered')) {
                             $current = $this->client->markAnswered($current);
                         }
@@ -853,9 +962,10 @@ final class MailAutomation
                         $reply = $reply->attach($attachment);
                     }
                     if ($this->sender === null) {
-                        $this->client->saveDraft($reply);
+                        $this->saveLoggedDraft($reply, $logger, $report);
                     } else {
                         $this->sender->send($reply);
+                        $logger->info('Action     Message sent');
                         if ($this->client->isAutomatic('answered')) {
                             $current = $this->client->markAnswered($current);
                         }
@@ -879,6 +989,16 @@ final class MailAutomation
             }
         }
         return [$current,$reprocess];
+    }
+
+    private function saveLoggedDraft(Email $draft, PhoreLogger $logger, RunReport $report): void
+    {
+        $this->client->saveDraft($draft);
+        $report->draftsCreated++;
+        $attachments = array_map(static fn ($attachment): string => $attachment->filename(), $draft->attachments());
+        $logger->info('Action     Draft saved{}', [
+            $attachments === [] ? '' : ' + ' . implode(', ', $attachments),
+        ]);
     }
 
     private function buildAiMailDraft(

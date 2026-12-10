@@ -7,7 +7,9 @@ namespace Lack\MailAutomation\Cli;
 use Lack\MailAutomation\MailAutomation;
 use Phore\Cli\Annotation\CliParameter;
 use Phore\Cli\Annotation\CliScope;
-use Phore\Cli\Output\Out;
+use Phore\Log\Driver\PhoreConsoleLoggerDriver;
+use Phore\Log\LogLevelEnum;
+use Phore\Log\PhoreLogger;
 
 #[CliScope('mail-automation')]
 final class MailAutomationCommand
@@ -23,6 +25,7 @@ final class MailAutomationCommand
      * @param string|null $mailId Optional phore/mail-client message reference.
      * @param string $bootstrap Bootstrap file returning MailAutomation.
      * @param bool $singleRun Process only the next unblocked message.
+     * @param bool $debug Show detailed technical console logs.
      *
      * @example vendor/bin/lack-mail-automation run --dry-run
      * @example vendor/bin/lack-mail-automation run --mail-id '<id>'
@@ -38,8 +41,17 @@ final class MailAutomationCommand
         string $bootstrap = 'automail/bootstrap.php',
         #[CliParameter('single-run', 'Process only the next unblocked message')]
         bool $singleRun = false,
+        #[CliParameter('debug', 'Show detailed technical logs')]
+        bool $debug = false,
     ): void {
+        $started = hrtime(true);
+        $this->configureConsole(PhoreLogger::GetInstance(), $debug);
         $automation = $this->loadBootstrap($bootstrap);
+        $logger = $automation->logger();
+        $this->configureConsole($logger, $debug);
+        $mode = $dryRun ? 'dry-run' : 'live';
+        $mode .= $mailId !== null ? ' | mail-id' : ($singleRun ? ' | single-run' : '');
+        $logger->info('MAIL AUTOMATION | {}', [$mode]);
         $report = $mailId === null
             ? $automation->run(dryRun: $dryRun, singleRun: $singleRun)
             : $automation->runMail($mailId, dryRun: $dryRun);
@@ -52,11 +64,31 @@ final class MailAutomationCommand
             count($report->errors()),
         );
 
+        $logger->result('SUMMARY ' . $message, [
+            'mailEvent' => 'summary',
+            'processed' => $report->processed,
+            'previewed' => $report->previewed,
+            'unmatched' => $report->unmatched,
+            'skipped' => $report->skipped,
+            'actionRequired' => $report->actionRequired,
+            'draftsCreated' => $report->draftsCreated,
+            'indexedSent' => $report->indexedSent,
+            'errors' => count($report->errors()),
+            'duration' => (hrtime(true) - $started) / 1e9,
+        ]);
         if (!$report->successful()) {
             throw new \RuntimeException('Mail automation failed: ' . $message);
         }
+    }
 
-        Out::TextSuccess('Mail automation finished: ' . $message);
+    private function configureConsole(PhoreLogger $logger, bool $debug): void
+    {
+        foreach ($logger->getDrivers() as $driver) {
+            if ($driver instanceof PhoreConsoleLoggerDriver) {
+                $driver->setMinSeverity($debug ? LogLevelEnum::DEBUG : LogLevelEnum::INFO);
+                $driver->setFormatter(new MailConsoleFormat($debug));
+            }
+        }
     }
 
     /**

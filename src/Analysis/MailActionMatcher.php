@@ -245,6 +245,9 @@ final class MailActionMatcher
                 'Configure MailAutomation with mailAnalyzer before registering mail actions.',
             );
         $id = $this->select($content, $context);
+        $context->routingEvaluated = true;
+        $context->selectedAction = $id;
+        $context->logger->info('Routing    {}', [$id ?? 'No matching action']);
 
         if ($context->dryRun) {
             return MailActions::pass();
