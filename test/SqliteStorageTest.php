@@ -15,6 +15,33 @@ use PHPUnit\Framework\TestCase;
 
 final class SqliteStorageTest extends TestCase
 {
+    public function testCardDavDtoAndCategoriesPreserveUnknownProperties(): void
+    {
+        $card = new \Sabre\VObject\Component\VCard([
+            'VERSION' => '4.0',
+            'UID' => 'urn:uuid:contact-test',
+            'FN' => 'Anna',
+            'EMAIL' => 'anna@example.org',
+            'X-OTHER-CLIENT' => 'preserve',
+            'CATEGORIES' => ['Customers', 'lack:automation', 'lack:status:lead'],
+        ]);
+        $mapper = new \Lack\MailAutomation\Contact\VCardMapper();
+        $data = $mapper->read($card, \Lack\MailAutomation\Contact\ContactData::class);
+        self::assertTrue($data->automationEnabled);
+        self::assertSame('lead', $data->status);
+        self::assertSame(['Customers'], $data->categories);
+        $before = get_object_vars($data);
+        $data->status = 'verified';
+        $data->postalCode = '12345';
+        $data->emailAddresses[] = 'new@example.org';
+        $mapper->write($card, $data, $before);
+        $reloaded = $mapper->read($card, \Lack\MailAutomation\Contact\ContactData::class);
+        self::assertSame('verified', $reloaded->status);
+        self::assertSame('12345', $reloaded->postalCode);
+        self::assertSame(['anna@example.org', 'new@example.org'], $reloaded->emailAddresses);
+        self::assertSame('preserve', (string)$card->{'X-OTHER-CLIENT'});
+    }
+
     public function testContactAliasesMetadataAndTagsPersistImmediately(): void
     {
         $storage = new SqliteStorage(new PDO('sqlite::memory:'));

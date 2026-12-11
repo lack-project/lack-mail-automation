@@ -12,7 +12,8 @@ final class VCardMapper
 {
     private const NATIVE = [
         'uid', 'name', 'emailAddresses', 'phoneNumbers', 'birthDate', 'street',
-        'postalCode', 'city', 'country', 'categories', 'photo',
+        'postalCode', 'city', 'country', 'categories', 'photo', 'automationEnabled',
+        'status', 'assignedAgent',
     ];
 
     /** @param class-string<ContactData> $class */
@@ -20,11 +21,18 @@ final class VCardMapper
     {
         $data = new $class((string)$card->UID);
         $data->name = (string)$card->FN;
+        $emails = array_values($card->select('EMAIL'));
+        usort($emails, static function ($a, $b): int {
+            $pref = static fn ($property): int => isset($property['PREF'])
+                ? (int)(string)$property['PREF']
+                : (str_contains(strtoupper((string)$property['TYPE']), 'PREF') ? 1 : 100);
+            return $pref($a) <=> $pref($b);
+        });
         $data->emailAddresses = array_values(array_unique(array_map(
             static fn ($value): string => strtolower(trim((string)$value)),
-            $card->select('EMAIL'),
+            $emails,
         )));
-        $data->phoneNumbers = array_map('strval', $card->select('TEL'));
+        $data->phoneNumbers = array_values(array_map('strval', $card->select('TEL')));
         $data->birthDate = isset($card->BDAY) ? (string)$card->BDAY : null;
         if (isset($card->ADR)) {
             $address = $card->ADR->getParts();
@@ -34,7 +42,25 @@ final class VCardMapper
             $data->country = (string)($address[6] ?? '');
         }
         foreach ($card->select('CATEGORIES') as $property) {
-            array_push($data->categories, ...$property->getParts());
+            foreach ($property->getParts() as $category) {
+                if ($category === 'lack:automation') {
+                    $data->automationEnabled = true;
+                } elseif (str_starts_with($category, 'lack:status:')) {
+                    $status = substr($category, strlen('lack:status:'));
+                    if ($data->status !== '' && $data->status !== $status) {
+                        throw new \UnexpectedValueException('Multiple LACK contact statuses.');
+                    }
+                    $data->status = $status;
+                } elseif (str_starts_with($category, 'lack:agent:')) {
+                    $agent = substr($category, strlen('lack:agent:'));
+                    if ($data->assignedAgent !== '' && $data->assignedAgent !== $agent) {
+                        throw new \UnexpectedValueException('Multiple LACK contact agents.');
+                    }
+                    $data->assignedAgent = $agent;
+                } else {
+                    $data->categories[] = $category;
+                }
+            }
         }
         if (isset($card->PHOTO)) {
             $photo = $card->PHOTO;
@@ -81,6 +107,27 @@ final class VCardMapper
                 foreach ($remaining as $value) {
                     $card->add($key, $value);
                 }
+                if ($key === 'EMAIL') {
+                    foreach ($card->select('EMAIL') as $property) {
+                        $preferred = strtolower(trim((string)$property)) === ($data->emailAddresses[0] ?? null);
+                        if ((string)$card->VERSION === '4.0') {
+                            unset($property['PREF']);
+                            if ($preferred) {
+                                $property['PREF'] = '1';
+                            }
+                        } else {
+                            $types = isset($property['TYPE']) ? $property['TYPE']->getParts() : [];
+                            $types = array_values(array_filter($types, static fn ($type) => strtoupper($type) !== 'PREF'));
+                            if ($preferred) {
+                                $types[] = 'PREF';
+                            }
+                            unset($property['TYPE']);
+                            if ($types !== []) {
+                                $property['TYPE'] = $types;
+                            }
+                        }
+                    }
+                }
             }
         }
         if ($changed('birthDate')) {
@@ -101,10 +148,21 @@ final class VCardMapper
                 $card->add('ADR', $parts);
             }
         }
-        if ($changed('categories')) {
+        if ($changed('categories') || $changed('automationEnabled')
+            || $changed('status') || $changed('assignedAgent')) {
+            $categories = $data->categories;
+            if ($data->automationEnabled) {
+                $categories[] = 'lack:automation';
+            }
+            if ($data->status !== '') {
+                $categories[] = 'lack:status:' . $data->status;
+            }
+            if ($data->assignedAgent !== '') {
+                $categories[] = 'lack:agent:' . $data->assignedAgent;
+            }
             unset($card->CATEGORIES);
-            if ($data->categories !== []) {
-                $card->add('CATEGORIES', $data->categories);
+            if ($categories !== []) {
+                $card->add('CATEGORIES', $categories);
             }
         }
         if ($changed('photo')) {
@@ -149,6 +207,17 @@ final class VCardMapper
         foreach ([$data->categories, $data->phoneNumbers] as $list) {
             if (!array_is_list($list) || array_filter($list, 'is_string') !== $list) {
                 throw new \InvalidArgumentException('Contact categories and phone numbers must be string lists.');
+            }
+        }
+        foreach ($data->categories as $category) {
+            if ($category === 'lack:automation' || str_starts_with($category, 'lack:status:')
+                || str_starts_with($category, 'lack:agent:')) {
+                throw new \InvalidArgumentException('Use typed contact status, agent and automation fields.');
+            }
+        }
+        foreach ([$data->status, $data->assignedAgent] as $value) {
+            if ($value !== '' && !preg_match('/^[a-zA-Z0-9._-]+$/D', $value)) {
+                throw new \InvalidArgumentException('Contact status and assigned agent must be stable identifiers.');
             }
         }
         if ($data->photo !== null && strlen($data->photo) > 2_000_000) {

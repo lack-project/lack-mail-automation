@@ -286,6 +286,43 @@ final class MailAutomationTest extends TestCase
         self::assertNull($automation->storage()->cursor('INBOX'));
     }
 
+    public function testDryRunCreatesRecipientFreeDraftAndRollsBackState(): void
+    {
+        [$automation, $transport] = $this->fixture();
+        $transport->addMessage('INBOX', 14, $this->headers(
+            from: 'customer@example.org',
+            to: 'me@example.org',
+            messageId: 'dry-preview@example.org',
+        ));
+        $automation->register(
+            Folder::Inbox,
+            static fn(Email $mail, MailContext $context): bool => true,
+            static function (Email $mail, MailContext $context): MailAction {
+                $context->createContact('customer@example.org', 'Preview');
+                $context->metadata->set('preview', true);
+                return MailActions::schedule()->sendReply('Preview answer');
+            },
+            automationId: 'preview-draft',
+        );
+        $report = $automation->run(dryRun: true, singleRun: true);
+        self::assertTrue($report->successful());
+        self::assertSame(1, $report->draftsCreated);
+        self::assertCount(1, $transport->messages['Drafts']);
+        $transport->select('Drafts');
+        $draft = (new MailClient($transport, 'test-account', from: 'me@example.org'))->peek(
+            (new \Phore\MailClient\Internal\Reference(
+                'test-account', 'Drafts', $transport->validity, (int)array_key_first($transport->messages['Drafts']),
+            ))->encode(),
+        );
+        self::assertStringStartsWith('[DRY RUN] ', $draft->subject());
+        self::assertSame([], [...$draft->to(), ...$draft->cc(), ...$draft->bcc()]);
+        self::assertStringContainsString('customer@example.org', $draft->body()->text());
+        self::assertStringContainsString('Preview answer', $draft->body()->text());
+        self::assertNull($automation->storage()->contacts()->findByEmail('customer@example.org'));
+        self::assertNull($automation->storage()->cursor('INBOX'));
+        self::assertNotContains(MailAutomation::DEFAULT_AUTOMATION_FLAGS['processed'], $transport->messages['INBOX'][14]);
+    }
+
     public function testVerifiedReplyCreatesContactAndAliasFromSentEvidence(): void
     {
         [$automation, $transport] = $this->fixture();
@@ -516,7 +553,8 @@ final class MailAutomationTest extends TestCase
     {
         $transport = new TestSyncTransport();
         $client = new MailClient($transport, 'test-account', from: 'me@example.org');
-        return [new MailAutomation($client, new PDO('sqlite::memory:')), $transport];
+        return [new MailAutomation($client, new PDO('sqlite::memory:'),
+            contactResolver: new \Lack\MailAutomation\ReplyContactResolver(\Lack\MailAutomation\ThreadContactPolicy::Auto)), $transport];
     }
 
     private function headers(

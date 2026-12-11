@@ -89,7 +89,7 @@ abstract class MailAgentAction
     protected function contactSource(MailAgentTurn $turn): array
     {
         $data = get_object_vars($turn->contact->getData());
-        unset($data['photo'], $data['instructions']);
+        unset($data['photo']);
         return $data;
     }
 

@@ -922,7 +922,14 @@ final class MailAutomation
             } else {
                 // Commit staged data before external delivery. An ambiguous
                 // failure must be reconciled, not retried as a fresh contact.
-                if (!$dryRun) {
+                if ($dryRun && $this->contactStore !== null) {
+                    foreach ($this->contactStore->changes() as $change) {
+                        $context->logger->info('DRY RUN contact {}: fields={}, status={} -> {}, objects={}', [
+                            $change['uid'], implode(', ', $change['fields']),
+                            $change['statusBefore'] ?? '(new)', $change['statusAfter'], $change['objectChanges'],
+                        ]);
+                    }
+                } else {
                     $this->contactStore?->commit();
                 }
                 if (!$actions->isComplete()) {

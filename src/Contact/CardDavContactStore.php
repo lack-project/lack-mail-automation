@@ -42,7 +42,7 @@ final class CardDavContactStore
     ) {
         $parts = parse_url($url);
         if (($parts['scheme'] ?? null) !== 'https' || empty($parts['host'])
-            || isset($parts['user'], $parts['pass']) || isset($parts['query']) || isset($parts['fragment'])
+            || isset($parts['user']) || isset($parts['pass']) || isset($parts['query']) || isset($parts['fragment'])
             || $username === '' || $password === '') {
             throw new \InvalidArgumentException('Configure an HTTPS CardDAV collection URL and credentials.');
         }
@@ -188,6 +188,30 @@ final class CardDavContactStore
             $entry['contact']->getStorage()->commit();
         }
         unset($entry);
+    }
+
+    /** @internal Preview only field names, status transitions and object counts. */
+    public function changes(): array
+    {
+        $changes = [];
+        foreach ($this->loaded as $entry) {
+            $contact = $entry['contact'];
+            $data = get_object_vars($contact->getData());
+            $before = $entry['before'];
+            $fields = [];
+            foreach ($data as $field => $value) {
+                if ($field !== 'uid' && ($before === null || $value !== $before[$field])) {
+                    $fields[] = $field;
+                }
+            }
+            $count = $contact->getStorage()->changeCount();
+            if ($fields !== [] || $count !== 0) {
+                $changes[] = ['uid' => $contact->id, 'new' => $before === null,
+                    'fields' => $fields, 'statusBefore' => $before['status'] ?? null,
+                    'statusAfter' => $data['status'], 'objectChanges' => $count];
+            }
+        }
+        return $changes;
     }
 
     private function book(): AddressbookCollection

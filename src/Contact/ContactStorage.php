@@ -92,6 +92,12 @@ final class ContactStorage
         $this->changes[$name] = null;
     }
 
+    /** @internal Count staged changes without exposing personal file names. */
+    public function changeCount(): int
+    {
+        return count($this->changes);
+    }
+
     /** @internal Commit only after successful action processing. */
     public function commit(): void
     {
@@ -129,7 +135,8 @@ final class ContactStorage
     private function key(string $name): string
     {
         $this->assertOpen();
-        if ($name === '' || strlen($name) > 512 || preg_match('/[\\\\:\x00-\x1f\x7f]/', $name)) {
+        if ($name === '' || strlen($name) > 512 || str_contains($name, '\\')
+            || preg_match('/[:\x00-\x1f\x7f]/', $name)) {
             throw new \InvalidArgumentException('Invalid contact object name.');
         }
         foreach (explode('/', $name) as $part) {
