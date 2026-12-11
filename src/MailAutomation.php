@@ -872,18 +872,11 @@ final class MailAutomation
             $resolution = new ContactResolution($contact === null ? ContactResolutionStatus::Unknown : ContactResolutionStatus::KnownAddress, $contact);
         }
         $messageLog->log($visible ? 'info' : 'debug', 'Contact    {}', [$resolution->status->value]);
-        if ($this->contactStore !== null && $direction === 'incoming' && $resolution->needsReview()) {
-            if (!$dryRun) {
-                $this->client->addFlag($mail, $this->automationFlags['actionRequired']);
-            } else {
-                $report->previewed++;
-            }
-            $report->actionRequired++;
-            $report->processed++;
-            return $dryRun ? 'DRY RUN - ACTION REQUIRED' : 'ACTION REQUIRED';
-        }
-
-        $context = new MailContext($mail,$folder,$direction,$resolution->contact,$resolution,$messageLog,$dryRun,$this->storage,$this->client,$mailContent);
+        // A generic mail action (e.g. a forwarded lead) does not depend on
+        // sender identity. Never inject an ambiguous contact into an action.
+        $reviewRequired = $this->contactStore !== null && $direction === 'incoming' && $resolution->needsReview();
+        $context = new MailContext($mail,$folder,$direction,$reviewRequired ? null : $resolution->contact,
+            $resolution,$messageLog,$dryRun,$this->storage,$this->client,$mailContent);
         $rules = $this->rulesFor($folder);
         $final = $mail;
         $handled = false;
@@ -941,6 +934,10 @@ final class MailAutomation
             break;
         }
 
+        if (!$handled && $reviewRequired) {
+            $handled = true;
+            $actionRequired = true;
+        }
         if (!$handled) {
             $report->skipped++;
             if ($dryRun && $context->selectedAction !== null) {

@@ -32,6 +32,10 @@ final class VCardMapper
             static fn ($value): string => strtolower(trim((string)$value)),
             $emails,
         )));
+        // FN is mandatory; a fallback email display name is not a known name.
+        if (in_array(strtolower(trim($data->name)), $data->emailAddresses, true)) {
+            $data->name = '';
+        }
         $data->phoneNumbers = array_values(array_map('strval', $card->select('TEL')));
         $data->birthDate = isset($card->BDAY) ? (string)$card->BDAY : null;
         if (isset($card->ADR)) {

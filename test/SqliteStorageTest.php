@@ -15,6 +15,47 @@ use PHPUnit\Framework\TestCase;
 
 final class SqliteStorageTest extends TestCase
 {
+    public function testContactObjectStorageStagesChangesAndIsolatesUids(): void
+    {
+        $root = sys_get_temp_dir() . '/lack-object-test-' . bin2hex(random_bytes(8));
+        mkdir($root, 0700);
+        try {
+            $backend = new \Phore\ObjectStore\ObjectStore(
+                new \Phore\ObjectStore\Driver\FileSystemObjectStoreDriver($root),
+            );
+            $one = new \Lack\MailAutomation\Contact\ContactStorage($backend, 'uid-one');
+            $two = new \Lack\MailAutomation\Contact\ContactStorage($backend, 'uid-two');
+            $one->write('documents/cv.pdf', 'preview');
+            self::assertSame(['documents/cv.pdf'], $one->files());
+            self::assertFalse($two->exists('documents/cv.pdf'));
+            $one->close();
+
+            $one = new \Lack\MailAutomation\Contact\ContactStorage($backend, 'uid-one');
+            self::assertFalse($one->exists('documents/cv.pdf'));
+            $one->write('documents/cv.pdf', 'committed');
+            $one->commit();
+            self::assertSame('committed', $one->read('documents/cv.pdf'));
+            self::assertSame(['documents/cv.pdf'], $one->files());
+            self::assertSame([], $two->files());
+            $one->delete('documents/cv.pdf');
+            $one->close();
+
+            $one = new \Lack\MailAutomation\Contact\ContactStorage($backend, 'uid-one');
+            self::assertSame('committed', $one->read('documents/cv.pdf'));
+            $this->expectException(\InvalidArgumentException::class);
+            $one->read('../other/cv.pdf');
+        } finally {
+            $entries = new \RecursiveIteratorIterator(
+                new \RecursiveDirectoryIterator($root, \FilesystemIterator::SKIP_DOTS),
+                \RecursiveIteratorIterator::CHILD_FIRST,
+            );
+            foreach ($entries as $entry) {
+                $entry->isDir() ? rmdir($entry->getPathname()) : unlink($entry->getPathname());
+            }
+            rmdir($root);
+        }
+    }
+
     public function testCardDavDtoAndCategoriesPreserveUnknownProperties(): void
     {
         $card = new \Sabre\VObject\Component\VCard([

@@ -208,7 +208,7 @@ final class MailActionMatcher
     {
         $contact = $context->contact;
         if ($action['scope'] === 'unknown') {
-            return $contact === null;
+            return $contact === null && !$context->contactResolution->needsReview();
         }
         if ($action['scope'] !== 'contact') {
             return true;
