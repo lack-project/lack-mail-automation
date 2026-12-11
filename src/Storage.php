@@ -5,6 +5,7 @@ namespace Lack\MailAutomation;
 use DateTimeImmutable;
 use PDO;
 use Phore\MailClient\Email;
+use Lack\MailAutomation\Contact\CardDavContactStore;
 
 interface AutomationStorage
 {
@@ -40,7 +41,7 @@ final class SqliteStorage implements AutomationStorage
 {
     private Contacts $contactRepository;
 
-    public function __construct(private PDO $pdo)
+    public function __construct(private PDO $pdo, private ?CardDavContactStore $cardDav = null)
     {
         if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'sqlite') {
             throw new \InvalidArgumentException('SqliteStorage requires a PDO SQLite connection.');
@@ -48,15 +49,34 @@ final class SqliteStorage implements AutomationStorage
         $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
         $this->initialize();
         $this->contactRepository = new Contacts($this);
+        $this->cardDav?->bind($this);
+    }
+
+    /** @internal Roll back all technical writes after a preview run. */
+    public function beginPreview(): void
+    {
+        $this->pdo->beginTransaction();
+    }
+
+    /** @internal */
+    public function endPreview(): void
+    {
+        if ($this->pdo->inTransaction()) {
+            $this->pdo->rollBack();
+        }
     }
 
     private function initialize(): void
     {
+        // The low-level SQLite-only fixture remains available for engine tests.
+        // Standard fromConfig() uses CardDAV and creates no local contact tables.
+        if ($this->cardDav === null) {
+            $this->pdo->exec('CREATE TABLE IF NOT EXISTS contacts (id TEXT PRIMARY KEY, name TEXT NOT NULL, primary_email TEXT NOT NULL UNIQUE)');
+            $this->pdo->exec('CREATE TABLE IF NOT EXISTS contact_aliases (email TEXT PRIMARY KEY, contact_id TEXT NOT NULL, name TEXT NULL, source TEXT NOT NULL, FOREIGN KEY(contact_id) REFERENCES contacts(id))');
+            $this->pdo->exec('CREATE INDEX IF NOT EXISTS idx_contact_aliases_contact ON contact_aliases(contact_id)');
+        }
         foreach ([
             'CREATE TABLE IF NOT EXISTS automation_state (k TEXT PRIMARY KEY, v TEXT NOT NULL)',
-            'CREATE TABLE IF NOT EXISTS contacts (id TEXT PRIMARY KEY, name TEXT NOT NULL, primary_email TEXT NOT NULL UNIQUE)',
-            'CREATE TABLE IF NOT EXISTS contact_aliases (email TEXT PRIMARY KEY, contact_id TEXT NOT NULL, name TEXT NULL, source TEXT NOT NULL, FOREIGN KEY(contact_id) REFERENCES contacts(id))',
-            'CREATE INDEX IF NOT EXISTS idx_contact_aliases_contact ON contact_aliases(contact_id)',
             'CREATE TABLE IF NOT EXISTS metadata (scope TEXT NOT NULL, scope_id TEXT NOT NULL, k TEXT NOT NULL, v TEXT NOT NULL, PRIMARY KEY(scope, scope_id, k))',
             'CREATE TABLE IF NOT EXISTS tags (scope TEXT NOT NULL, scope_id TEXT NOT NULL, name TEXT NOT NULL, value TEXT NULL, PRIMARY KEY(scope, scope_id, name))',
             'CREATE INDEX IF NOT EXISTS idx_tags_lookup ON tags(scope, name, value, scope_id)',
@@ -120,6 +140,7 @@ final class SqliteStorage implements AutomationStorage
 
     public function contactFindByEmail(string $email): ?Contact
     {
+        if ($this->cardDav !== null) { return $this->cardDav->findByEmail($email); }
         $email = $this->normalizeEmail($email);
         $stmt = $this->pdo->prepare('SELECT contact_id FROM contact_aliases WHERE email = ?'); $stmt->execute([$email]);
         $id = $stmt->fetchColumn(); return $id === false ? null : $this->contactFindById((string)$id);
@@ -127,6 +148,7 @@ final class SqliteStorage implements AutomationStorage
 
     public function contactFindById(string $id): ?Contact
     {
+        if ($this->cardDav !== null) { return $this->cardDav->findById($id); }
         $stmt = $this->pdo->prepare('SELECT id,name,primary_email FROM contacts WHERE id = ?'); $stmt->execute([$id]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC); if ($row === false) { return null; }
         $aliases = [];
@@ -137,23 +159,35 @@ final class SqliteStorage implements AutomationStorage
 
     public function contactCreate(string $email, ?string $name = null, string $source = 'manual'): Contact
     {
+        if ($this->cardDav !== null) { return $this->cardDav->create($email, $name); }
         $email = $this->normalizeEmail($email);
         $existing = $this->contactFindByEmail($email); if ($existing !== null) { return $existing; }
         $emailSlug = preg_replace('/[^a-z0-9]+/', '_', str_replace('@', '_at_', $email));
         $emailSlug = trim((string)$emailSlug, '_');
         $id = 'contact-' . $emailSlug . '-' . substr(hash('sha256', $email), 0, 8);
         if ($this->contactFindById($id) !== null) { throw new \RuntimeException('Contact ID collision.'); }
-        $this->pdo->beginTransaction();
+        $ownsTransaction = !$this->pdo->inTransaction();
+        if ($ownsTransaction) {
+            $this->pdo->beginTransaction();
+        }
         try {
             $this->pdo->prepare('INSERT INTO contacts(id,name,primary_email) VALUES(?,?,?)')->execute([$id,$name ?? '',$email]);
             $this->pdo->prepare('INSERT INTO contact_aliases(email,contact_id,name,source) VALUES(?,?,?,?)')->execute([$email,$id,$name,$source]);
-            $this->pdo->commit();
-        } catch (\Throwable $e) { $this->pdo->rollBack(); throw $e; }
+            if ($ownsTransaction) {
+                $this->pdo->commit();
+            }
+        } catch (\Throwable $e) {
+            if ($ownsTransaction) {
+                $this->pdo->rollBack();
+            }
+            throw $e;
+        }
         return $this->contactFindById($id) ?? throw new \RuntimeException('Contact creation failed.');
     }
 
     public function contactAll(): iterable
     {
+        if ($this->cardDav !== null) { yield from $this->cardDav->all(); return; }
         $stmt = $this->pdo->query('SELECT id FROM contacts ORDER BY lower(name), lower(primary_email), id');
         while (($id = $stmt->fetchColumn()) !== false) {
             $contact = $this->contactFindById((string)$id);
@@ -162,10 +196,31 @@ final class SqliteStorage implements AutomationStorage
     }
 
     public function contactSetName(string $id, string $name): void
-    { $this->pdo->prepare('UPDATE contacts SET name=? WHERE id=?')->execute([$name,$id]); }
+    {
+        if ($this->cardDav !== null) {
+            $contact = $this->cardDav->findById($id)
+                ?? throw new \RuntimeException('CardDAV contact not found.');
+            $contact->getData()->name = $name;
+            return;
+        }
+        $this->pdo->prepare('UPDATE contacts SET name=? WHERE id=?')->execute([$name,$id]);
+    }
 
     public function contactAddAlias(string $id, string $email, ?string $name, string $source): ContactAlias
     {
+        if ($this->cardDav !== null) {
+            $email = $this->normalizeEmail($email);
+            $known = $this->cardDav->findByEmail($email);
+            if ($known !== null && $known->id !== $id) {
+                throw new \RuntimeException('Alias belongs to another CardDAV contact.');
+            }
+            $data = $this->cardDav->findById($id)?->getData()
+                ?? throw new \RuntimeException('CardDAV contact not found.');
+            if (!in_array($email, $data->emailAddresses, true)) {
+                $data->emailAddresses[] = $email;
+            }
+            return new ContactAlias($email, $name, $source);
+        }
         $email = $this->normalizeEmail($email);
         $known = $this->contactFindByEmail($email);
         if ($known !== null && $known->id !== $id) { throw new \RuntimeException('Alias belongs to another contact.'); }
@@ -179,6 +234,9 @@ final class SqliteStorage implements AutomationStorage
 
     public function contactSetAliasName(string $id, string $email, ?string $name): void
     {
+        if ($this->cardDav !== null) {
+            throw new \LogicException('CardDAV aliases do not carry application-specific names.');
+        }
         $email = $this->normalizeEmail($email);
         $stmt = $this->pdo->prepare('UPDATE contact_aliases SET name=? WHERE email=? AND contact_id=?'); $stmt->execute([$name,$email,$id]);
         if ($stmt->rowCount() === 0) { throw new \RuntimeException('Alias not found.'); }
@@ -186,6 +244,16 @@ final class SqliteStorage implements AutomationStorage
 
     public function contactSetPrimaryEmail(string $id, string $email): void
     {
+        if ($this->cardDav !== null) {
+            $email = $this->normalizeEmail($email);
+            $data = $this->cardDav->findById($id)?->getData()
+                ?? throw new \RuntimeException('CardDAV contact not found.');
+            if (!in_array($email, $data->emailAddresses, true)) {
+                throw new \InvalidArgumentException('Primary email must already belong to contact.');
+            }
+            $data->emailAddresses = [$email, ...array_values(array_diff($data->emailAddresses, [$email]))];
+            return;
+        }
         $email = $this->normalizeEmail($email);
         $stmt = $this->pdo->prepare('SELECT 1 FROM contact_aliases WHERE email=? AND contact_id=?'); $stmt->execute([$email,$id]);
         if ($stmt->fetchColumn() === false) { throw new \RuntimeException('Primary email must already be an alias.'); }
@@ -194,6 +262,12 @@ final class SqliteStorage implements AutomationStorage
 
     public function contactRemoveAlias(string $id, string $email): void
     {
+        if ($this->cardDav !== null) {
+            $data = $this->cardDav->findById($id)?->getData()
+                ?? throw new \RuntimeException('CardDAV contact not found.');
+            $data->emailAddresses = array_values(array_diff($data->emailAddresses, [$this->normalizeEmail($email)]));
+            return;
+        }
         $email = $this->normalizeEmail($email);
         $contact = $this->contactFindById($id) ?? throw new \RuntimeException('Contact not found.');
         if ($contact->primaryEmail === $email) { throw new \RuntimeException('Cannot remove the primary email alias.'); }
@@ -202,18 +276,27 @@ final class SqliteStorage implements AutomationStorage
 
     public function metadataGet(string $scope, string $scopeId, string $key, mixed $default = null): mixed
     {
+        if ($scope === 'contact' && $this->cardDav !== null) {
+            throw new \LogicException('Contact business data belongs in the CardDAV DTO.');
+        }
         $stmt = $this->pdo->prepare('SELECT v FROM metadata WHERE scope=? AND scope_id=? AND k=?'); $stmt->execute([$scope,$scopeId,$key]);
         $value = $stmt->fetchColumn(); return $value === false ? $default : json_decode((string)$value, true, 512, JSON_THROW_ON_ERROR);
     }
 
     public function metadataSet(string $scope, string $scopeId, string $key, mixed $value): void
     {
+        if ($scope === 'contact' && $this->cardDav !== null) {
+            throw new \LogicException('Contact business data belongs in the CardDAV DTO.');
+        }
         $json = json_encode($value, JSON_THROW_ON_ERROR);
         $this->pdo->prepare('INSERT INTO metadata(scope,scope_id,k,v) VALUES(?,?,?,?) ON CONFLICT(scope,scope_id,k) DO UPDATE SET v=excluded.v')->execute([$scope,$scopeId,$key,$json]);
     }
 
     public function metadataAll(string $scope, string $scopeId): array
     {
+        if ($scope === 'contact' && $this->cardDav !== null) {
+            throw new \LogicException('Contact business data belongs in the CardDAV DTO.');
+        }
         $stmt = $this->pdo->prepare('SELECT k,v FROM metadata WHERE scope=? AND scope_id=? ORDER BY k'); $stmt->execute([$scope,$scopeId]);
         $out = []; while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) { $out[$row['k']] = json_decode($row['v'], true, 512, JSON_THROW_ON_ERROR); }
         return $out;
@@ -221,6 +304,9 @@ final class SqliteStorage implements AutomationStorage
 
     public function tagSet(string $scope, string $scopeId, string $name, ?string $value = null): void
     {
+        if ($scope === 'contact' && $this->cardDav !== null) {
+            throw new \LogicException('Contact business data belongs in the CardDAV DTO.');
+        }
         $name = $this->normalizeTagName($name);
         $this->pdo->prepare('INSERT INTO tags(scope,scope_id,name,value) VALUES(?,?,?,?) ON CONFLICT(scope,scope_id,name) DO UPDATE SET value=excluded.value')
             ->execute([$scope,$scopeId,$name,$value]);
@@ -228,6 +314,9 @@ final class SqliteStorage implements AutomationStorage
 
     public function tagHas(string $scope, string $scopeId, string $name, ?string $value = null): bool
     {
+        if ($scope === 'contact' && $this->cardDav !== null) {
+            throw new \LogicException('Contact business data belongs in the CardDAV DTO.');
+        }
         $name = $this->normalizeTagName($name);
         if ($value === null) {
             $stmt = $this->pdo->prepare('SELECT 1 FROM tags WHERE scope=? AND scope_id=? AND name=?');
@@ -241,6 +330,9 @@ final class SqliteStorage implements AutomationStorage
 
     public function tagValue(string $scope, string $scopeId, string $name): ?string
     {
+        if ($scope === 'contact' && $this->cardDav !== null) {
+            throw new \LogicException('Contact business data belongs in the CardDAV DTO.');
+        }
         $name = $this->normalizeTagName($name);
         $stmt = $this->pdo->prepare('SELECT value FROM tags WHERE scope=? AND scope_id=? AND name=?');
         $stmt->execute([$scope,$scopeId,$name]);
@@ -250,12 +342,18 @@ final class SqliteStorage implements AutomationStorage
 
     public function tagRemove(string $scope, string $scopeId, string $name): void
     {
+        if ($scope === 'contact' && $this->cardDav !== null) {
+            throw new \LogicException('Contact business data belongs in the CardDAV DTO.');
+        }
         $name = $this->normalizeTagName($name);
         $this->pdo->prepare('DELETE FROM tags WHERE scope=? AND scope_id=? AND name=?')->execute([$scope,$scopeId,$name]);
     }
 
     public function tagAll(string $scope, string $scopeId): array
     {
+        if ($scope === 'contact' && $this->cardDav !== null) {
+            throw new \LogicException('Contact business data belongs in the CardDAV DTO.');
+        }
         $stmt = $this->pdo->prepare('SELECT name,value FROM tags WHERE scope=? AND scope_id=? ORDER BY name');
         $stmt->execute([$scope,$scopeId]);
         $out = [];

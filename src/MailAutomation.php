@@ -6,6 +6,7 @@ use Lack\MailAutomation\Attributes\OnFolderAutomation;
 use Lack\MailAutomation\Attributes\OnMailAction;
 use Lack\MailAutomation\Content\AiMail;
 use Lack\MailAutomation\Content\AiMailDraft;
+use Lack\MailAutomation\Contact\CardDavContactStore;
 use PDO;
 use Phore\Log\PhoreLogger;
 use Phore\MailClient\Email;
@@ -77,6 +78,7 @@ final class MailAutomation
         private ?Analysis\MailAnalyzer $mailAnalyzer = null,
         Folder|string $inboxFolder = Folder::Inbox,
         Folder|string $sentFolder = Folder::Sent,
+        private ?CardDavContactStore $contactStore = null,
     ) {
         $this->logger = ($logger ?? PhoreLogger::GetInstance())->scope('mailAutomation');
         $this->inboxFolder = $this->resolveFolder($inboxFolder);
@@ -86,7 +88,10 @@ final class MailAutomation
             if ($storage === '') { throw new \InvalidArgumentException('SQLite storage path must not be empty.'); }
             $storage = new PDO('sqlite:' . $storage);
         }
-        $this->storage = $storage instanceof PDO ? new SqliteStorage($storage) : $storage;
+        if ($contactStore !== null && !$storage instanceof PDO) {
+            throw new \InvalidArgumentException('CardDAV requires the engine-owned SQLite technical store.');
+        }
+        $this->storage = $storage instanceof PDO ? new SqliteStorage($storage, $contactStore) : $storage;
         $this->storage->bindAccount($client->accountId());
         if ($client->fromAddress() === null) { throw new \InvalidArgumentException('Mail automation requires a configured From address.'); }
         $this->resolver = $contactResolver ?? new ReplyContactResolver();
@@ -126,7 +131,9 @@ final class MailAutomation
         $automation = new self(
             client: $mailbox->connect(),
             storage: $config->storage,
+            contactResolver: new ReplyContactResolver($config->threadContactPolicy),
             logger: $config->logger,
+            contactStore: $config->cardDav,
             mailAnalyzer: new Analysis\MailAnalyzer(
                 aiOptions: $config->aiOptions,
             ),
@@ -327,30 +334,26 @@ final class MailAutomation
         bool $processExistingOutgoing = false,
         bool $dryRun = false,
     ): RunReport {
-        $report = new RunReport();
-        $this->drainFolder(
-            $this->sentFolder,
-            true,
-            $processExistingOutgoing,
-            $dryRun,
-            $report,
-        );
-
-        return $report;
+        $this->beginPreview($dryRun);
+        try {
+            $report = new RunReport();
+            $this->drainFolder($this->sentFolder, true, $processExistingOutgoing, $dryRun, $report);
+            return $report;
+        } finally {
+            $this->endPreview($dryRun);
+        }
     }
 
     public function scanInbox(bool $dryRun = false): RunReport
     {
-        $report = new RunReport();
-        $this->drainFolder(
-            $this->inboxFolder,
-            false,
-            false,
-            $dryRun,
-            $report,
-        );
-
-        return $report;
+        $this->beginPreview($dryRun);
+        try {
+            $report = new RunReport();
+            $this->drainFolder($this->inboxFolder, false, false, $dryRun, $report);
+            return $report;
+        } finally {
+            $this->endPreview($dryRun);
+        }
     }
 
     public function addRules(object|callable|string $rules): self
@@ -444,6 +447,7 @@ final class MailAutomation
         $this->acquireRunLock();
 
         try {
+            $this->beginPreview($dryRun);
             $report = new RunReport();
             $this->deferred = [];
             $this->logger->debug(
@@ -480,7 +484,11 @@ final class MailAutomation
 
             return $report;
         } finally {
-            $this->releaseRunLock();
+            try {
+                $this->endPreview($dryRun);
+            } finally {
+                $this->releaseRunLock();
+            }
         }
     }
 
@@ -507,6 +515,7 @@ final class MailAutomation
         $this->acquireRunLock();
 
         try {
+            $this->beginPreview($dryRun);
             $report = new RunReport();
             $mail = $this->client->peek($mailId);
             $ownAddress = $this->client->fromAddress()?->getAddress();
@@ -560,7 +569,29 @@ final class MailAutomation
 
             return $report;
         } finally {
-            $this->releaseRunLock();
+            try {
+                $this->endPreview($dryRun);
+            } finally {
+                $this->releaseRunLock();
+            }
+        }
+    }
+
+    private function beginPreview(bool $dryRun): void
+    {
+        if (!$dryRun) {
+            return;
+        }
+        if (!$this->storage instanceof SqliteStorage) {
+            throw new \LogicException('Dry-run requires a rollback-capable technical store.');
+        }
+        $this->storage->beginPreview();
+    }
+
+    private function endPreview(bool $dryRun): void
+    {
+        if ($dryRun && $this->storage instanceof SqliteStorage) {
+            $this->storage->endPreview();
         }
     }
 
@@ -793,6 +824,27 @@ final class MailAutomation
         ?Content\AiMail $mailContent = null,
         bool $ignoreBlockingFlags = false,
         ?PhoreLogger $messageLog = null,
+    ): string {
+        $this->contactStore?->begin();
+        try {
+            return $this->processMessageInUnit(
+                $mail, $folder, $direction, $dryRun, $report,
+                $mailContent, $ignoreBlockingFlags, $messageLog,
+            );
+        } finally {
+            $this->contactStore?->end();
+        }
+    }
+
+    private function processMessageInUnit(
+        Email $mail,
+        string $folder,
+        string $direction,
+        bool $dryRun,
+        RunReport $report,
+        ?Content\AiMail $mailContent,
+        bool $ignoreBlockingFlags,
+        ?PhoreLogger $messageLog,
     ): string
     {
         $visible = $messageLog !== null;
@@ -820,8 +872,11 @@ final class MailAutomation
             $resolution = new ContactResolution($contact === null ? ContactResolutionStatus::Unknown : ContactResolutionStatus::KnownAddress, $contact);
         }
         $messageLog->log($visible ? 'info' : 'debug', 'Contact    {}', [$resolution->status->value]);
-
-        $context = new MailContext($mail,$folder,$direction,$resolution->contact,$resolution,$messageLog,$dryRun,$this->storage,$this->client,$mailContent);
+        // A generic mail action (e.g. a forwarded lead) does not depend on
+        // sender identity. Never inject an ambiguous contact into an action.
+        $reviewRequired = $this->contactStore !== null && $direction === 'incoming' && $resolution->needsReview();
+        $context = new MailContext($mail,$folder,$direction,$reviewRequired ? null : $resolution->contact,
+            $resolution,$messageLog,$dryRun,$this->storage,$this->client,$mailContent);
         $rules = $this->rulesFor($folder);
         $final = $mail;
         $handled = false;
@@ -857,12 +912,32 @@ final class MailAutomation
             }
             if ($actions->isActionRequired()) {
                 $actionRequired = true;
-            } elseif (!$dryRun && !$actions->isComplete()) {
-                [$final,$reprocess] = $this->executeActions($final,$actions,$context->logger->scope('actions'),$report);
+            } else {
+                // Commit staged data before external delivery. An ambiguous
+                // failure must be reconciled, not retried as a fresh contact.
+                if ($dryRun && $this->contactStore !== null) {
+                    foreach ($this->contactStore->changes() as $change) {
+                        $context->logger->info('DRY RUN contact {}: fields={}, status={} -> {}, objects={}', [
+                            $change['uid'], implode(', ', $change['fields']),
+                            $change['statusBefore'] ?? '(new)', $change['statusAfter'], $change['objectChanges'],
+                        ]);
+                    }
+                } else {
+                    $this->contactStore?->commit();
+                }
+                if (!$actions->isComplete()) {
+                    [$final, $reprocess] = $this->executeActions(
+                        $final, $actions, $context->logger->scope('actions'), $report, $dryRun,
+                    );
+                }
             }
             break;
         }
 
+        if (!$handled && $reviewRequired) {
+            $handled = true;
+            $actionRequired = true;
+        }
         if (!$handled) {
             $report->skipped++;
             if ($dryRun && $context->selectedAction !== null) {
@@ -884,7 +959,9 @@ final class MailAutomation
             $final = $this->client->addFlag($final, $this->automationFlags['processed']);
         }
         if ($reprocess && $final->messageId() !== null) { $this->deferred[$final->messageId()] = true; }
-        $this->storage->recordHistory($resolution->contact?->id,$final,$direction,$folder);
+        if (!$dryRun) {
+            $this->storage->recordHistory($context->contact?->id, $final, $direction, $folder);
+        }
         $report->processed++;
         $messageLog->debug('Finished message processing: handled={}, reprocess={}, actionRequired={}', [$handled, $reprocess, $actionRequired]);
         if ($dryRun) {
@@ -912,12 +989,24 @@ final class MailAutomation
         return null;
     }
 
-    private function executeActions(Email $mail, MailAction $actions, PhoreLogger $logger, RunReport $report): array
+    private function executeActions(Email $mail, MailAction $actions, PhoreLogger $logger, RunReport $report, bool $dryRun): array
     {
         $current = $mail;
         $reprocess = false;
         foreach ($actions->items() as $item) {
             $logger->debug('Execute action {}', [$item['type']]);
+            if ($dryRun) {
+                $draft = match ($item['type']) {
+                    'sendMail' => $item['args'][0],
+                    'sendAiMailDraft', 'saveAiMailDraft' => $this->buildAiMailDraft($current, $item['args'][0]),
+                    'sendReply' => $this->buildReply($current, $item['args']),
+                    default => null,
+                };
+                if ($draft !== null) {
+                    $this->saveLoggedDraft($this->previewDraft($draft), $logger, $report);
+                }
+                continue;
+            }
             switch ($item['type']) {
                 case 'persistConversationState':
                     [$scope, $key, $value] = $item['args'];
@@ -957,10 +1046,7 @@ final class MailAutomation
                     }
                     break;
                 case 'sendReply':
-                    $reply = $this->client->reply($current,$item['args'][0]);
-                    foreach ($item['args'][1] ?? [] as $attachment) {
-                        $reply = $reply->attach($attachment);
-                    }
+                    $reply = $this->buildReply($current, $item['args']);
                     if ($this->sender === null) {
                         $this->saveLoggedDraft($reply, $logger, $report);
                     } else {
@@ -989,6 +1075,34 @@ final class MailAutomation
             }
         }
         return [$current,$reprocess];
+    }
+
+    private function buildReply(Email $mail, array $args): Email
+    {
+        $reply = $this->client->reply($mail, $args[0]);
+        foreach ($args[1] ?? [] as $attachment) {
+            $reply = $reply->attach($attachment);
+        }
+        return $reply;
+    }
+
+    private function previewDraft(Email $draft): Email
+    {
+        $recipients = [];
+        foreach (['To' => $draft->to(), 'Cc' => $draft->cc(), 'Bcc' => $draft->bcc()] as $field => $addresses) {
+            $recipients[] = $field . ': ' . implode(', ', array_map(
+                static fn ($address): string => $address->getAddress(), $addresses,
+            ));
+        }
+        // New Email: no recipients, source ID or source flags.
+        $preview = (new Email(subject: '[DRY RUN] ' . $draft->subject()))
+            ->withSignature(false)
+            ->withMarkdown("**DRY RUN - NICHT SENDEN**\n\n"
+                . implode("\n\n", $recipients) . "\n\n---\n\n" . $draft->body()->markdown());
+        foreach ($draft->attachments() as $attachment) {
+            $preview = $preview->attach($attachment);
+        }
+        return $preview;
     }
 
     private function saveLoggedDraft(Email $draft, PhoreLogger $logger, RunReport $report): void

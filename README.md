@@ -1,80 +1,102 @@
-# Lack Mail Automation
+# LACK Mail Automation
 
-AI-native mailbox automation using `phore/mail-client` and
-`phore/ai-harness` (`dev-main`, GPT-5.4 or newer).
+AI-native mailbox automation with CardDAV contacts, contact-scoped ObjectStore
+and IMAP Inbox/Sent/Drafts using `phore/ai-harness` and `phore/mail-client`.
 
-## Bootstrap
+## Start
 
-Return one `MailAutomation` instance from `automail/bootstrap.php`:
+Configure an HTTPS CardDAV address book and private persistent ObjectStore.
+Return a `MailAutomation` instance from
+[automail/bootstrap.php](examples/01-bootstrap.php), register actions and run:
 
-```php
-<?php
-
-use Lack\MailAutomation\MailAutomation;
-use Lack\MailAutomation\MailAutomationConfig;
-
-return MailAutomation::fromConfig(new MailAutomationConfig(
-    mailbox: dirname(__DIR__) . '/mailclient.yaml',
-    actionsDirectory: __DIR__ . '/actions',
-));
+```bash
+vendor/bin/lack-mail-automation run --dry-run --single-run
 ```
 
-Configure folders and the `processed`, `error` and `actionRequired` flags in
-the mailbox YAML/JSON. The library owns connection, storage, locking, sync,
-analysis and action discovery.
+Preview executes actions and AI. Generated mail is saved in IMAP Drafts with
+`[DRY RUN]`, no To/Cc/Bcc, and the intended recipients in the body. No SMTP,
+source flags, cursor, contact or document changes persist.
+
+## Actions and contacts
+
+| API | Purpose |
+|---|---|
+| `CardDavContactStore` | HTTPS address book, credentials, DTO class and ObjectStore |
+| `Contact::getData()` | Typed mutable DTO, automatically committed on success |
+| `Contact::getStorage()` | Scoped `files()`, `exists()`, `read()`, `write()`, `delete()` |
+| `MailContext::createContact($email, $name)` | Stage/find and associate a contact |
+| `#[OnMailAction(scope: ...)]` | mail = all, contact = resolved, unknown = no contact |
+| `contactFilter` | Strict DTO property filters before AI |
+| `priority` | Highest priority evaluated first |
+| `MailActions::pass()` | Continue to the next eligible action |
+
+```php
+#[OnMailAction(
+    condition: 'The current mail answers our initial enquiry.',
+    priority: 50,
+    scope: 'contact',
+    contactFilter: ['automationEnabled' => true, 'status' => 'initial-contact'],
+)]
+final class ReplyAction
+{
+    public function __invoke(AiMail $mail, Contact $contact): MailAction
+    {
+        $contact->getData()->status = 'reply-received';
+        return $mail->ai_reply('Thank the applicant and ask for missing details.')->draft();
+    }
+}
+```
+
+Inject `AiMail`, `MailContext`, `Contact`, a configured `ContactData` subclass
+or `Contacts` by parameter type. Only one terminal action handles a mail;
+`pass()` allows subsequent actions to use the staged contact.
+
+Standard vCard fields include name, email addresses, phone, birthday, address,
+categories and PHOTO. Edit status and automation through categories:
+
+- `lack:automation`: present = enabled; absent = disabled (default).
+- `lack:status:lead`: one application status.
+- `lack:agent:recruiting`: one application agent.
+
+Extend `ContactData` with initialized typed public properties and PHPDoc.
+Other fields use individual `X-LACK-*` properties (scalar, backed enum or
+JSON array). The client must preserve custom fields. Unrelated vCard
+properties are preserved; updates use ETags.
+
+Files use `contacts/uid-<sha256(uid)>/` within the private ObjectStore,
+never a file inventory in the vCard. The filesystem driver requires an
+existing private root; the bootstrap example creates it lazily. The driver
+must support recursive `walk()`; the current Phore S3 driver does not.
 
 ## CLI
 
 | Command | Effect |
 |---|---|
-| `vendor/bin/lack-mail-automation run` | Scan Sent, Inbox, then additional action folders |
-| `vendor/bin/lack-mail-automation run --dry-run` | Analyze/select without executing handlers or delivery |
-| `vendor/bin/lack-mail-automation run --single-run` | Process only the next unblocked message, then stop |
-| `vendor/bin/lack-mail-automation run --mail-id '<id>'` | Retry one message without advancing a folder cursor |
+| `run` | Sent, Inbox, then additional action folders |
+| `run --dry-run` | Full preview; recipient-free drafts only |
+| `run --single-run` | Next unblocked message, including no match |
+| `run --mail-id '<id>'` | Retry one message without cursor advance |
+| `run --debug` | Technical logging |
 
-Combine `--single-run` with `--dry-run` to preview one message. Sent history
-indexing without automation still runs first; an unmatched message counts as
-one attempt. A normal single run saves its cursor before stopping.
+Use the prefix `vendor/bin/lack-mail-automation` for every command.
+SQLite contains cursor, analysis cache and technical conversation state.
+Use a fresh database and contact store for this breaking change.
+IMAP remains authoritative for observed mail and Sent evidence.
 
-Console output is grouped by mail with a header, selected action, loaded
-skills, tool names, draft results and duration. Already blocked messages and
-Sent indexing without actions remain in sync diagnostics. `--debug` shows
-technical details and full message IDs. The CLI only changes console drivers;
-other structured log drivers retain the full context. Explicit Harness
-`debug_log` configuration takes precedence over the default log adapter.
-Dry-run previews routing, not actual skill or tool execution by business handlers.
-
-Override the default bootstrap with `--bootstrap`.
-
-## Actions
-
-Register public methods or invokable classes using `#[OnMailAction]`.
-The condition defines the complete semantic rule; higher priority breaks ties
-between equally valid matches. Unmatched or ambiguous mail is not routed.
+## Details
 
 - [Bootstrap](examples/01-bootstrap.php)
 - [Initial contact](examples/actions/InitialContactAction.php)
-- [Reply requesting missing CV data](examples/actions/ReplyAction.php)
-- [Application flow and AI options](docs/direct-mail-actions.md)
+- [Contact reply](examples/actions/ReplyAction.php)
+- [Action and Harness options](docs/direct-mail-actions.md)
+- [Stateful Mail Agents](docs/mail-agents.md)
 
-## AI content
+`ThreadContactPolicy::Review` (default) requires manual review for unknown
+senders linked by reply headers. `Auto` explicitly permits adding aliases;
+headers alone do not prove identity. `Disabled` matches only known addresses.
+Conflicting contacts are never silently merged.
 
-`AiMail` extends Harness `AiContent`: use `ai_text()`, `ai_struct()`,
-`ai_choice()` or `ai_query_content()` on the bound conversation. Use
-`PromptFile` for trusted application prompts; mail and attachments are data,
-not instructions.
-
-| Method | Result |
-|---|---|
-| `ai_mail()`, `ai_reply()`, `ai_forward()` | Generate an `AiMailDraft` |
-| `setRecipient()`, `setSubject()`, `setText()`, `attach()` | Return an updated draft |
-| `draft()`, `send()` | Schedule saving or delivery |
-
-Replies derive recipient and subject from the source mail to preserve
-threading. An unanswerable draft requires manual review; generation alone
-does not send mail.
-
-## Stateful Mail Agents
-
-Use `MailAgentAction` for a recurring dialog with case-local skills, tools,
-workspace and resumable AI state. See [Mail Agents](docs/mail-agents.md).
+CardDAV, ObjectStore and IMAP/SMTP cannot share a transaction. The engine
+validates and commits staged contact data before delivery. Reconcile ambiguous
+failures manually rather than blindly retrying. Actions and plugins must use
+the staged APIs; arbitrary application I/O is outside dry-run guarantees.

@@ -4,6 +4,7 @@
 
 Return the instance from [01-bootstrap.php](../examples/01-bootstrap.php).
 Configure mailbox folders and automation flags in the mailbox YAML/JSON.
+CardDAV and private ObjectStore are mandatory in the standard bootstrap.
 
 Optional: set Harness options in `MailAutomationConfig(aiOptions: [...])`.
 For example, `['model' => 'gpt-5.4-mini', 'max_output_tokens' => 4096]`.
@@ -26,7 +27,8 @@ information; enable them only in an authorized environment.
 vendor/bin/lack-mail-automation run
 ```
 
-`--dry-run` analyzes and selects but skips business handlers and delivery.
+`--dry-run` runs handlers and AI. Only recipient-free IMAP Drafts with
+`[DRY RUN]` persist; contact and object changes are discarded.
 `--mail-id '<id>'` retries one message without moving a folder cursor.
 The library owns connection, locking, sync and flags.
 
@@ -34,7 +36,9 @@ The library owns connection, locking, sync and flags.
 
 Concrete `*Action.php` classes under `actionsDirectory` with
 `#[OnMailAction]` are discovered recursively. No parallel registry.
-Put the complete routing condition in the attribute; priority breaks ties only.
+Put the complete semantic routing condition in the attribute. Higher priority
+groups are evaluated first. `scope` and `contactFilter` are evaluated in PHP
+before AI; an action can return `MailActions::pass()` to continue.
 
 See [initial contact](../examples/actions/InitialContactAction.php) and
 [reply](../examples/actions/ReplyAction.php).
