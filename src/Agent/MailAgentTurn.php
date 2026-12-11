@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Lack\MailAutomation\Agent;
 
 use Lack\MailAutomation\Content\AiMail;
+use Lack\MailAutomation\Contact;
 use Lack\MailAutomation\Content\AiMailDraft;
 use Phore\AiHarness\Content\AiDocument;
 use Phore\AiHarness\Content\ContentType;
@@ -28,6 +29,7 @@ final class MailAgentTurn
         public readonly string $caseId,
         public readonly string $workspace,
         public readonly string $recipient,
+        public readonly Contact $contact,
         private array $artifacts = [],
     ) {
     }

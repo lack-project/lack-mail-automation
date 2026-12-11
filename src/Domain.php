@@ -6,6 +6,8 @@ use DateTimeImmutable;
 use Phore\Log\PhoreLogger;
 use Phore\MailClient\Email;
 use Phore\MailClient\MailClient;
+use Lack\MailAutomation\Contact\ContactData;
+use Lack\MailAutomation\Contact\ContactStorage;
 
 interface ContactResolver
 {
@@ -24,6 +26,7 @@ enum ContactResolutionStatus: string
     case KnownAddress = 'known_address';
     case ContactCreated = 'contact_created';
     case AliasAdded = 'alias_added';
+    case AliasReview = 'alias_review';
     case Conflict = 'conflict';
     case OutgoingMissing = 'outgoing_missing';
 }
@@ -48,7 +51,7 @@ final readonly class ContactResolution
     ) {}
 
     public function needsReview(): bool
-    { return in_array($this->status, [ContactResolutionStatus::Conflict, ContactResolutionStatus::OutgoingMissing], true); }
+    { return in_array($this->status, [ContactResolutionStatus::Conflict, ContactResolutionStatus::OutgoingMissing, ContactResolutionStatus::AliasReview], true); }
 
     public function isConflict(): bool
     { return $this->status === ContactResolutionStatus::Conflict; }
@@ -214,12 +217,38 @@ final class Contact
         string $name,
         string $primaryEmail,
         array $aliases,
+        private readonly ?ContactData $data = null,
+        private readonly ?ContactStorage $objectStorage = null,
     ) {
         $this->name = $name;
         $this->primaryEmail = $primaryEmail;
         $this->aliases = $aliases;
         $this->metadata = new MetadataBag($storage, 'contact', $id);
         $this->tagBag = new TagBag($storage, 'contact', $id);
+    }
+
+    /**
+     * The contact's typed CardDAV data. Changes are staged until the action
+     * succeeds. Do not retain the object beyond the current mail.
+     *
+     * @example $contact->getData()->automationEnabled = true;
+     * @see self::getStorage()
+     */
+    public function getData(): ContactData
+    {
+        return $this->data ?? throw new \LogicException('Contact DTO requires CardDAV configuration.');
+    }
+
+    /**
+     * Object storage scoped to this contact UID, with staged writes/deletions.
+     *
+     * @example $contact->getStorage()->write('cv.pdf', $bytes);
+     * @see self::getData()
+     */
+    public function getStorage(): ContactStorage
+    {
+        return $this->objectStorage
+            ?? throw new \LogicException('Contact storage requires CardDAV configuration.');
     }
 
     public function setName(string $name): void
@@ -277,6 +306,15 @@ final class Contact
     {
         $fresh = $this->storage->contacts()->findById($this->id);
         if ($fresh === null) { throw new \RuntimeException('Contact disappeared.'); }
+        if ($this->data !== null) {
+            $this->name = $this->data->name;
+            $this->primaryEmail = $this->data->emailAddresses[0] ?? '';
+            $this->aliases = array_map(
+                static fn(string $email): ContactAlias => new ContactAlias($email, null, 'carddav'),
+                $this->data->emailAddresses,
+            );
+            return;
+        }
         $this->name = $fresh->name;
         $this->primaryEmail = $fresh->primaryEmail;
         $this->aliases = $fresh->aliases;
@@ -347,7 +385,7 @@ final class MailContext
         public readonly Email $mail,
         public readonly string $folder,
         public readonly string $direction,
-        public readonly ?Contact $contact,
+        public ?Contact $contact,
         public readonly ContactResolution $contactResolution,
         public PhoreLogger $logger,
         public readonly bool $dryRun,
@@ -385,6 +423,18 @@ final class MailContext
 
     public function tags(): array
     { return $this->tagBag->all(); }
+
+    /**
+     * Find or stage a contact and associate it with the current action.
+     * The application must validate a lead address before calling this method.
+     *
+     * @example $contact = $context->createContact('lead@example.org', 'Anna');
+     * @see Contact::getData()
+     */
+    public function createContact(string $email, ?string $name = null): Contact
+    {
+        return $this->contact = $this->mailbox->contacts->create($email, $name);
+    }
 
     public function createContactForRecipient(?string $email = null): Contact
     {

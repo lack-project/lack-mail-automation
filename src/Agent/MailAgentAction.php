@@ -7,6 +7,8 @@ namespace Lack\MailAutomation\Agent;
 use Lack\MailAutomation\Attributes\OnMailAction;
 use Lack\MailAutomation\Content\AiMail;
 use Lack\MailAutomation\Content\AiMailDraft;
+use Lack\MailAutomation\Contact\ContactWorkspace;
+use Lack\MailAutomation\MailContext;
 use Lack\MailAutomation\MailAction;
 use Lack\MailAutomation\MailActions;
 use Phore\AiHarness\Client\AiRequestException;
@@ -21,7 +23,7 @@ use RuntimeException;
 
 /**
  * Stateful, draft-only mail agent registered through the normal OnMailAction
- * discovery. Each case has an isolated workspace and resumable AI state.
+ * discovery. Each contact has an isolated agent workspace and resumable AI state.
  */
 abstract class MailAgentAction
 {
@@ -49,17 +51,55 @@ abstract class MailAgentAction
     /**
      * Process one observed incoming mail. The current conversation and
      * configured skills are authoritative; previous provider state is optional.
-     * @example return $agent($mail);
+     * @example return $agent($mail, $mailContext);
      * @see OnMailAction
      */
-    final public function __invoke(AiMail $mail): MailAction
+    final public function __invoke(AiMail $mail, MailContext $context): MailAction
     {
         $attributes = (new ReflectionClass($this))->getAttributes(OnMailAction::class);
         $config = count($attributes) === 1 ? $attributes[0]->newInstance() : null;
-        if ($config === null || $config->id === null
-            || $config->skillsDirectory === null || $config->workspaceDirectory === null) {
-            throw new RuntimeException('Mail agent requires one OnMailAction with id and both directories.');
+        if ($config === null || $config->id === null || $config->skillsDirectory === null
+            || $config->scope !== 'contact') {
+            throw new RuntimeException('Mail agent requires contact scope, action ID and skills directory.');
         }
+        if ($context->contact === null || $context->contactResolution->needsReview()) {
+            return MailActions::actionRequired();
+        }
+        $caseId = hash('sha256', $context->mailbox->client->accountId() . "\0" . $config->id
+            . "\0" . $context->contact->id);
+        $workspace = new ContactWorkspace($context->contact->getStorage(), 'agent/'
+            . hash('sha256', $config->id) . '/');
+        try {
+            $result = $this->handleTurn($mail, $context, $config, $caseId, $workspace->path);
+            if (!$result->isActionRequired() && !$result->isPass()) {
+                $workspace->stage();
+            }
+            return $result;
+        } finally {
+            $workspace->close();
+        }
+    }
+
+    /** Prepare application contact data before starting the dialog. */
+    protected function prepareContact(MailAgentTurn $turn): void
+    {
+    }
+
+    /** Application may exclude internal/manual fields from the model context. */
+    protected function contactSource(MailAgentTurn $turn): array
+    {
+        $data = get_object_vars($turn->contact->getData());
+        unset($data['photo'], $data['instructions']);
+        return $data;
+    }
+
+    private function handleTurn(
+        AiMail $mail,
+        MailContext $mailContext,
+        OnMailAction $config,
+        string $caseId,
+        string $workspace,
+    ): MailAction {
         if ($mail->metadata->direction !== 'incoming' || count($mail->from) !== 1) {
             return MailActions::actionRequired();
         }
@@ -69,16 +109,12 @@ abstract class MailAgentAction
             $mail->getOriginalMail()->replyTo(),
         );
         if (!filter_var($recipient, FILTER_VALIDATE_EMAIL)
+            || !in_array($recipient, $mailContext->contact->getData()->emailAddresses, true)
             || ($replyTargets !== [] && $replyTargets !== [$recipient])) {
             return MailActions::actionRequired();
         }
 
-        // Der Mail-Thread ist account-scoped; der Job erhält einen getrennten State.
-        $route = $mail->scope()->get('mail-agent-route');
-        if ($route !== null && $route !== ['id' => $config->id, 'recipient' => $recipient]) {
-            return MailActions::actionRequired();
-        }
-        $caseId = hash('sha256', $config->id . "\0" . $mail->scope()->id);
+        // Technical agent state is scoped to the account, contact UID and action.
         $scope = $mail->scopeFor($caseId);
         $state = $scope->get('agent-state', []);
         $messageId = $mail->metadata->id;
@@ -99,8 +135,8 @@ abstract class MailAgentAction
             }
         }
 
-        $workspace = $this->workspace($config->workspaceDirectory, $caseId);
-        $turn = new MailAgentTurn($mail, $caseId, $workspace, $recipient, $state['artifacts'] ?? []);
+        $turn = new MailAgentTurn($mail, $caseId, $workspace, $recipient, $mailContext->contact, $state['artifacts'] ?? []);
+        $this->prepareContact($turn);
         $instructions = $this->instructions();
         $context = $mail->newAgentContext([
             new DeveloperPrompt(
@@ -139,20 +175,18 @@ abstract class MailAgentAction
 
         // Die aktuellen Quellen werden pro Turn übergeben, nicht in den
         // stabilen Setup-Hash aufgenommen. So bleibt der Cursor fortsetzbar.
-        $seed = $mail->recipientScope($config->id, $recipient)->get('seed');
-        $seedSources = $seed === null ? [] : [new FilePrompt(
-            'case-seed.json',
-            json_encode($seed, JSON_THROW_ON_ERROR),
-            'application/json',
-            alias: 'case-seed',
-            allowInstructions: false,
-        )];
         $prompts = [
-            ...$seedSources,
+            new FilePrompt(
+                'contact.json',
+                json_encode($this->contactSource($turn), JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+                'application/json',
+                alias: 'contact',
+                allowInstructions: false,
+            ),
             ...$mail->agentSources(),
             'Handle the current incoming message. Inspect actual history and attachments '
             . 'as needed, including any human-edited Sent copies. '
-            . 'The existing workspace is the durable case record.',
+            . 'The contact DTO and contact workspace are the durable profile record.',
         ];
         try {
             $context->task($prompts, ['max_callback_rounds' => 40]);
@@ -169,7 +203,6 @@ abstract class MailAgentAction
         }
 
         $decision = $turn->decision();
-        $mail->scope()->set('mail-agent-route', ['id' => $config->id, 'recipient' => $recipient]);
         $next = $state;
         $next['aiState'] = $context->exportState();
         $next['configHash'] = $configHash;
@@ -221,22 +254,6 @@ abstract class MailAgentAction
         return MailActions::schedule()
             ->saveAiMailDraft($draft)
             ->persistConversationState($scope, 'agent-state', $next);
-    }
-
-    private function workspace(string $base, string $caseId): string
-    {
-        if (!is_dir($base) && !mkdir($base, 0700, true) && !is_dir($base)) {
-            throw new RuntimeException('Cannot create mail agent workspace base: ' . $base);
-        }
-        $root = realpath($base);
-        if ($root === false) {
-            throw new RuntimeException('Cannot resolve mail agent workspace base: ' . $base);
-        }
-        $path = $root . '/' . $caseId;
-        if (is_link($path) || (!is_dir($path) && !mkdir($path, 0700) && !is_dir($path))) {
-            throw new RuntimeException('Cannot create isolated mail agent workspace: ' . $path);
-        }
-        return $path;
     }
 
     private function configurationHash(string $directory, string $instructions): string

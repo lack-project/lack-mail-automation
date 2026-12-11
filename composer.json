@@ -10,6 +10,10 @@
   "require": {
     "php": ">=8.5",
     "ext-json": "*",
+    "ext-gd": "*",
+    "mstilkerich/carddavclient": "^1.6",
+    "sabre/vobject": "^4.5",
+    "phore/objectstore": "dev-master",
     "ext-pdo": "*",
     "ext-pdo_sqlite": "*",
     "phore/ai-harness": "dev-main",

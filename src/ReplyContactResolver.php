@@ -5,10 +5,21 @@ namespace Lack\MailAutomation;
 use Phore\MailClient\Email;
 use Phore\MailClient\MailClient;
 
+enum ThreadContactPolicy: string
+{
+    case Disabled = 'disabled';
+    case Review = 'review';
+    case Auto = 'auto';
+}
+
 final class ReplyContactResolver implements ContactResolver
 {
     private ?MailClient $client = null;
     private ?AutomationStorage $storage = null;
+
+    public function __construct(private readonly ThreadContactPolicy $policy = ThreadContactPolicy::Review)
+    {
+    }
 
     public function bind(MailClient $client, AutomationStorage $storage): void
     {
@@ -28,14 +39,21 @@ final class ReplyContactResolver implements ContactResolver
             return new ContactResolution($known === null ? ContactResolutionStatus::Unknown : ContactResolutionStatus::KnownAddress, $known);
         }
 
-        $replyId = $mail->inReplyTo();
-        if ($replyId === null) {
+        $references = array_values(array_unique(array_filter([$mail->inReplyTo(), ...array_reverse($mail->references())])));
+        if ($this->policy === ThreadContactPolicy::Disabled || $references === []) {
             return new ContactResolution($known === null ? ContactResolutionStatus::Unknown : ContactResolutionStatus::KnownAddress, $known);
         }
 
-        $evidence = $storage->sentEvidence($replyId);
+        $evidence = null;
+        foreach ($references as $reference) {
+            $candidate = $storage->sentEvidence($reference);
+            if ($candidate !== null) {
+                $evidence = $candidate;
+                break;
+            }
+        }
         if ($evidence === null) {
-            return new ContactResolution(ContactResolutionStatus::OutgoingMissing, $known);
+            return new ContactResolution($known === null ? ContactResolutionStatus::OutgoingMissing : ContactResolutionStatus::KnownAddress, $known);
         }
 
         try {
@@ -58,6 +76,10 @@ final class ReplyContactResolver implements ContactResolver
             return new ContactResolution(ContactResolutionStatus::KnownAddress, $known, false, $evidence);
         }
 
+        // Thread headers are not identity proof. Only opt-in Auto may add an alias.
+        if ($this->policy === ThreadContactPolicy::Review) {
+            return new ContactResolution(ContactResolutionStatus::AliasReview, null, false, $evidence);
+        }
         if ($recipientContact !== null) {
             $recipientContact->addAlias($from, source: 'verified_reply');
             return new ContactResolution(ContactResolutionStatus::AliasAdded, $recipientContact, true, $evidence);
