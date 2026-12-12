@@ -280,7 +280,7 @@ final class AiMailActionsTest extends TestCase
         $storage->method('metadataAll')->willReturn([]);
         $storage->expects(self::never())->method('metadataSet');
         $client = new MailClient(
-            $this->createMock(SyncTransport::class), 'preview-account', from: 'me@example.org',
+            $this->createStub(SyncTransport::class), 'preview-account', from: 'me@example.org',
         );
         $analyzer = new MailAnalyzer();
         $logger = PhoreLogger::GetInstance();

@@ -61,8 +61,9 @@ stage a draft. The library does not infer a source version from arbitrary DTOs.
 | manual_review | Flag for human review |
 
 `onCompletion()` validates the result and returns a fixed-recipient
-`AiMailDraft`, or null for review. `isReplyToSentArtifact()` requires the
-latest actual Sent message with exact artifact bytes. The agent never sends
+`AiMailDraft`, or null for review. `isReplyToSentArtifact()` requires a reply
+to the latest indexed Sent message before the current mail with exactly the
+current recipient in To, no Cc, and matching artifact bytes. The agent never sends
 directly. A draft reservation prevents blind retry after an ambiguous failure.
 
 On successful processing, contact and staged document changes commit before

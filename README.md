@@ -65,8 +65,10 @@ Inject `AiMail`, `MailContext`, `Contact`, a configured `ContactData` subclass
 or `Contacts` by parameter type. The engine resolves the contact first, then
 loads observed Inbox/Sent correspondence for its currently verified email
 addresses, including other threads. Unknown senders retain reference-based
-thread context. Messages involving unrelated external recipients are excluded.
-Missing referenced messages or unreadable historical attachments block routing;
+thread context. Known-contact history includes only correspondence whose visible
+From/To/Cc addresses belong to the mailbox or that contact. Bcc is not part of
+this history selection. Missing referenced messages or unreadable historical
+attachments block routing;
 no facts are silently reconstructed. Only one terminal action handles a mail;
 `pass()` allows subsequent actions to use the staged contact.
 
@@ -103,7 +105,8 @@ SQLite contains cursor, analysis cache and technical conversation state.
 Use a fresh database and contact store for this breaking change.
 IMAP remains authoritative for observed mail and Sent evidence. Contact context
 uses messages already indexed by this automation; a fresh installation must
-complete its initial mailbox sync before all older correspondence is available.
+complete its initial mailbox sync before the retained, indexed older
+correspondence is available.
 
 ## Details
 
