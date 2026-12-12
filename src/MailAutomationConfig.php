@@ -4,57 +4,53 @@ declare(strict_types=1);
 
 namespace Lack\MailAutomation;
 
-use Phore\Log\PhoreLogger;
 use Lack\MailAutomation\Contact\CardDavContactStore;
+use Phore\Log\PhoreLogger;
 use Phore\MailClient\MailboxConfig;
 
-/**
- * Application configuration for the standard MailAutomation bootstrap.
- *
- * Mailbox folders and automation flags remain part of MailboxConfig. This
- * object adds only automation-owned paths and AI/action-discovery settings.
- */
+/** Configuration for the standard contact-based mail automation bootstrap. */
 final readonly class MailAutomationConfig
 {
     /**
-     * @param MailboxConfig|string $mailbox Mailbox config object or local YAML/JSON file.
-     * @param string $actionsDirectory Directory scanned recursively for mail actions.
-     * @param CardDavContactStore $cardDav Authoritative address book and private contact object storage.
-     * @param string $storage SQLite technical state path; defaults to "var/mail-automation.sqlite".
-     * @param array<string,mixed> $aiOptions Options passed to the AI harness.
-     * @param string $actionPattern Filename pattern for discovered action classes.
-     * @param bool $flagUnhandled Flag unmatched AI-routed messages for manual review.
-     * @param string|null $lockFile Lock path; defaults to "<storage>.lock".
-     * @param PhoreLogger|null $logger Optional application logger.
+     * Configure mailbox, contacts and action discovery in one place.
      *
-     * @example
-     * $config = new MailAutomationConfig(
-     *     mailbox: __DIR__ . '/mailbox.yaml',
-     *     actionsDirectory: __DIR__ . '/actions',
-     *     cardDav: $cardDav,
-     * );
+     * The address book owns the ObjectStore connection. Mail bodies and history
+     * are read from IMAP on each turn; no database or saved cursor is required.
+     *
+     * @param MailboxConfig|string $mailbox Config object or readable YAML/JSON file.
+     * @param string $actionsDirectory Directory containing attributed action classes.
+     * @param CardDavContactStore $cardDav Address book and private ObjectStore.
+     * @param array<string,mixed> $aiOptions Options passed to the AI harness.
+     * @param string $actionPattern Filename pattern for action discovery.
+     * @param bool $flagUnhandled Flag unmatched mail for manual review.
+     * @param string $lockFile Shared process lock for all workers of this mailbox.
+     * @param PhoreLogger|null $logger Application logger.
+     * @param list<string> $historyFolders Additional IMAP archives to read each turn.
+     * @throws \InvalidArgumentException When a required path or pattern is empty.
+     * @example $config = new MailAutomationConfig($mailbox, __DIR__ . '/actions', $cardDav);
      * @see MailAutomation::fromConfig()
      */
     public function __construct(
         public MailboxConfig|string $mailbox,
         public string $actionsDirectory,
         public CardDavContactStore $cardDav,
-        public ThreadContactPolicy $threadContactPolicy = ThreadContactPolicy::Review,
-        public string $storage = 'var/mail-automation.sqlite',
         public array $aiOptions = [],
         public string $actionPattern = '*Action.php',
         public bool $flagUnhandled = true,
-        public ?string $lockFile = null,
+        public string $lockFile = 'var/mail-automation.lock',
         public ?PhoreLogger $logger = null,
+        public array $historyFolders = [],
     ) {
-        if (trim($storage) === '') {
-            throw new \InvalidArgumentException('Mail automation storage path must not be empty.');
+        foreach (['actionsDirectory' => $actionsDirectory, 'actionPattern' => $actionPattern,
+            'lockFile' => $lockFile] as $name => $value) {
+            if (trim($value) === '') {
+                throw new \InvalidArgumentException('Mail automation ' . $name . ' must not be empty.');
+            }
         }
-        if (trim($actionsDirectory) === '') {
-            throw new \InvalidArgumentException('Mail automation actions directory must not be empty.');
-        }
-        if (trim($actionPattern) === '') {
-            throw new \InvalidArgumentException('Mail automation action pattern must not be empty.');
+        foreach ($historyFolders as $folder) {
+            if (!is_string($folder) || trim($folder) === '') {
+                throw new \InvalidArgumentException('Mail history folders must be nonempty IMAP folder names.');
+            }
         }
     }
 }

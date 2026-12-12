@@ -6,16 +6,9 @@ namespace Lack\MailAutomation\Test;
 
 use DateTimeImmutable;
 use Lack\MailAutomation\Agent\MailAgentTurn;
-use Lack\MailAutomation\Analysis\ContentAnalysis;
-use Lack\MailAutomation\Analysis\ConversationFile;
-use Lack\MailAutomation\Analysis\ConversationFileInfo;
-use Lack\MailAutomation\Analysis\ConversationHistory;
-use Lack\MailAutomation\Analysis\ConversationScope;
-use Lack\MailAutomation\Analysis\ConversationStore;
 use Lack\MailAutomation\Analysis\MailActionMatcher;
 use Lack\MailAutomation\Analysis\MailAnalyzer;
 use Lack\MailAutomation\Attributes\OnMailAction;
-use Lack\MailAutomation\AutomationStorage;
 use Lack\MailAutomation\Contact;
 use Lack\MailAutomation\Contact\ContactData;
 use Lack\MailAutomation\Contact\ContactStorage;
@@ -25,13 +18,10 @@ use Lack\MailAutomation\Content\MailSummary;
 use Lack\MailAutomation\Folder;
 use Lack\MailAutomation\MailAction;
 use Lack\MailAutomation\MailActions;
-use Lack\MailAutomation\SqliteStorage;
-use PDO;
 use PHPUnit\Framework\TestCase;
 use Phore\AiHarness\Content\AiContent;
 use Phore\AiHarness\Content\AiMarkdown;
 use Phore\AiHarness\ToolType\RecoverableToolException;
-use Phore\Log\PhoreLogger;
 use Phore\MailClient\Email;
 use Phore\MailClient\Internal\SyncTransport;
 use Phore\MailClient\MailClient;
@@ -47,66 +37,6 @@ final class AiConditionAction
     }
 }
 
-final class MemoryConversationStore implements ConversationStore
-{
-    public array $metadata = [];
-    public array $fileData = [];
-
-    public function get(
-        string $scopeId,
-        string $key,
-        mixed $default = null,
-    ): mixed {
-        return $this->metadata[$scopeId][$key] ?? $default;
-    }
-
-    public function set(string $scopeId, string $key, mixed $value): void
-    {
-        $this->metadata[$scopeId][$key] = $value;
-    }
-
-    public function all(string $scopeId): array
-    {
-        return $this->metadata[$scopeId] ?? [];
-    }
-
-    public function getFile(
-        string $scopeId,
-        string $name,
-    ): ?ConversationFile {
-        return $this->fileData[$scopeId][$name] ?? null;
-    }
-
-    public function putFile(
-        string $scopeId,
-        string $name,
-        string $content,
-        ?string $mediaType = null,
-    ): ConversationFile {
-        return $this->fileData[$scopeId][$name] = new ConversationFile(
-            $name,
-            $content,
-            $mediaType,
-            new DateTimeImmutable('2026-01-01T00:00:00+00:00'),
-        );
-    }
-
-    public function files(string $scopeId): array
-    {
-        $out = [];
-        foreach ($this->fileData[$scopeId] ?? [] as $name => $file) {
-            $out[$name] = new ConversationFileInfo(
-                $name,
-                $file->mediaType,
-                strlen($file->content),
-                $file->modifiedAt,
-            );
-        }
-
-        return $out;
-    }
-}
-
 final class AiMailActionsTest extends TestCase
 {
     public function testPublishedArtifactSurvivesTurnsAndRequiresCurrentSourceVersion(): void
@@ -115,23 +45,14 @@ final class AiMailActionsTest extends TestCase
         self::assertTrue(mkdir($root, 0700));
         try {
             $backend = new ObjectStore(new FileSystemObjectStoreDriver($root));
-            $history = new SqliteStorage(new PDO('sqlite::memory:'));
             $data = new ContactData('artifact-contact');
             $data->emailAddresses = ['user@example.org'];
             $mail = $this->mailContent();
             $makeTurn = static function (
                 ContactStorage $storage,
                 array $artifacts = [],
-            ) use ($mail, $data, $history): MailAgentTurn {
-                $contact = new Contact(
-                    id: $data->uid,
-                    storage: $history,
-                    name: '',
-                    primaryEmail: $data->emailAddresses[0],
-                    aliases: [],
-                    data: $data,
-                    objectStorage: $storage,
-                );
+            ) use ($mail, $data): MailAgentTurn {
+                $contact = new Contact($data, $storage);
                 return new MailAgentTurn(
                     $mail, 'case-one', 'user@example.org', $contact, $artifacts,
                 );
@@ -179,135 +100,126 @@ final class AiMailActionsTest extends TestCase
         }
     }
 
-    public function testMissingReferenceRequiresAnActuallyObservedMessage(): void
+    public function testContactHistoryIsRebuiltFromImapWithCurrentAliasesAndBcc(): void
     {
-        $mail = $this->mailContent();
-        $storage = new SqliteStorage(new PDO('sqlite::memory:'));
-        [$history, $missing] = ConversationHistory::build(
-            $mail->metadata, $storage, 'account', 'policy', 'me@example.org',
-        );
-        self::assertSame([], $history);
-        self::assertSame(['<previous@example.org>'], $missing);
-
-        $previous = $mail->getHistory()[0];
-        $this->storeObserved($storage, $previous);
-        $storage->metadataSet(
-            'ai-thread', 'policy:' . hash('sha256', "account\0" . $previous->messageId),
-            $previous->id, true,
-        );
-        [$history, $missing] = ConversationHistory::build(
-            $mail->metadata, $storage, 'account', 'policy', 'me@example.org',
-        );
-        self::assertSame(['previous'], array_column($history, 'id'));
-        self::assertSame([], $missing);
-    }
-
-    public function testContactHistoryUsesCurrentAliasesAcrossThreadsAndModelChanges(): void
-    {
-        $storage = new SqliteStorage(new PDO('sqlite::memory:'));
-        $current = $this->historySummary('current', ['from' => ['alias-b@example.org']]);
-        $old = $this->historySummary('old-thread', ['from' => ['alias-a@example.org']]);
-        $sent = $this->historySummary('sent-thread', [
-            'from' => ['me@example.org'], 'to' => ['alias-b@example.org'],
-            'direction' => 'outgoing', 'date' => '2026-01-01T10:00:00+00:00',
-        ]);
-        foreach ([$current, $old, $sent] as $entry) {
-            $this->storeObserved($storage, $entry, policy: 'earlier-model-policy');
-        }
-
-        [$history, $missing] = ConversationHistory::build(
-            $current, $storage, 'account', 'new-model-policy', 'me@example.org',
-            knownContactEmails: ['ALIAS-A@example.org', 'alias-b@example.org'],
-        );
-        self::assertSame(['old-thread', 'sent-thread'], array_column($history, 'id'));
-        self::assertSame([], $missing);
-
-        // Entfernte Aliase ändern die nächste Sicht ohne Umschreiben der Nachrichten.
-        [$history] = ConversationHistory::build(
-            $current, $storage, 'account', 'new-model-policy', 'me@example.org',
-            knownContactEmails: ['alias-b@example.org'],
-        );
-        self::assertSame(['sent-thread'], array_column($history, 'id'));
-
-        // Ohne Kontakt bleibt der unabhängige RFC-Thread unabhängig.
-        [$thread] = ConversationHistory::build(
-            $current, $storage, 'account', 'new-model-policy', 'me@example.org',
-        );
-        self::assertSame([], $thread);
-    }
-
-    public function testContactHistoryExcludesThirdPartiesAndOtherAccounts(): void
-    {
-        $storage = new SqliteStorage(new PDO('sqlite::memory:'));
-        $current = $this->historySummary('current');
+        $headers = static fn (string $from, string $to, string $id, string $extra = ''): string =>
+            "From: $from\r\nTo: $to\r\nSubject: $id\r\nMessage-ID: <$id@example.org>\r\n"
+            . "Date: Thu, 01 Jan 2026 10:00:00 +0000\r\n$extra\r\n";
         $messages = [
-            'allowed-in' => [],
-            'allowed-out' => [
-                'direction' => 'outgoing', 'from' => ['me@example.org'],
-                'to' => ['user@example.org'], 'cc' => ['alias@example.org'],
+            'INBOX' => [
+                1 => [$headers('alias-a@example.org', 'me@example.org', 'old'), 'Full old body', []],
+                2 => [$headers('alias-b@example.org', 'me@example.org', 'current'), 'Current body', []],
+                3 => [$headers('alias-b@example.org', 'me@example.org', 'group', "Cc: other@example.org\r\n"), 'Private group', []],
+                4 => [$headers('other@example.org', 'me@example.org', 'foreign'), 'Unrelated', []],
+                5 => [$headers('alias-b@example.org', 'me@example.org', 'deleted'), 'Deleted', ['\\Deleted']],
             ],
-            'group-in' => ['cc' => ['other@example.org']],
-            'group-out' => [
-                'direction' => 'outgoing', 'from' => ['me@example.org'],
-                'to' => ['user@example.org', 'other@example.org'],
+            'Sent' => [
+                1 => [$headers('me@example.org', '', 'bcc', "Bcc: alias-b@example.org\r\n"), 'Full Bcc body', []],
+                2 => [$headers('me@example.org', 'alias-b@example.org', 'sent'), 'Full sent body', []],
+                3 => [$headers('me@example.org', 'alias-b@example.org', 'hidden-third-party', "Bcc: other@example.org\r\n"), 'Hidden third party', []],
             ],
-            'foreign-sender' => ['from' => ['other@example.org'], 'cc' => ['user@example.org']],
-            'not-to-mailbox' => ['to' => ['alias@example.org']],
-            'multiple-senders' => ['from' => ['user@example.org', 'alias@example.org']],
+            'Archive' => [
+                1 => [$headers('alias-a@example.org', 'me@example.org', 'old'), 'Full old body', []],
+                2 => [$headers('alias-b@example.org', 'me@example.org', 'archived'), 'Archived body', []],
+            ],
+            'Drafts' => [
+                1 => [$headers('me@example.org', 'alias-b@example.org', 'draft'), 'Not sent', ['\\Draft']],
+            ],
         ];
-        foreach ($messages as $id => $overrides) {
-            $this->storeObserved($storage, $this->historySummary($id, $overrides));
-        }
-        $this->storeObserved($storage, $this->historySummary('foreign-account'), account: 'other-account');
-
-        [$history, $missing] = ConversationHistory::build(
-            $current, $storage, 'account', 'policy', 'me@example.org',
-            knownContactEmails: ['user@example.org', 'alias@example.org'],
+        $folder = 'INBOX';
+        $transport = $this->createMock(SyncTransport::class);
+        $transport->method('select')->willReturnCallback(static function (string $name) use (&$folder): array {
+            $folder = $name;
+            return ['uidvalidity' => 7];
+        });
+        $transport->method('search')->willReturnCallback(static function () use (&$messages, &$folder): array {
+            return array_keys($messages[$folder]);
+        });
+        $transport->method('syncFlags')->willReturnCallback(
+            static function (array $uids) use (&$messages, &$folder): array {
+                return array_intersect_key(
+                    array_map(static fn (array $row): array => $row[2], $messages[$folder]),
+                    array_flip($uids),
+                );
+            },
         );
-        self::assertSame(['allowed-in', 'allowed-out'], array_column($history, 'id'));
-        self::assertSame([], $missing);
+        $transport->method('metadata')->willReturnCallback(
+            static function (int $uid) use (&$messages, &$folder): array {
+                return [
+                    'UID' => $uid, 'FLAGS' => $messages[$folder][$uid][2],
+                    'BODYSTRUCTURE' => ['TEXT', 'PLAIN', ['CHARSET', 'UTF-8'], null, null, '7BIT',
+                        strlen($messages[$folder][$uid][1]), 1],
+                ];
+            },
+        );
+        $transport->method('part')->willReturnCallback(
+            static function (int $uid, string $part) use (&$messages, &$folder): string {
+                return $messages[$folder][$uid][$part === 'HEADER' ? 0 : 1];
+            },
+        );
+        $transport->expects(self::never())->method('flag');
+        $transport->expects(self::never())->method('append');
+        $client = new MailClient($transport, 'contact-history', from: 'me@example.org');
+        $current = $client->syncFolder('INBOX')->added[1];
+        $analyzer = new MailAnalyzer();
+        $mail = $analyzer->analyze(
+            $current, $client, 'incoming',
+            knownContactEmails: ['ALIAS-A@example.org', 'alias-b@example.org'],
+            historyFolders: ['Archive', 'Drafts'],
+        );
+        $subjects = array_column($mail->getHistory(), 'subject');
+        sort($subjects);
+        self::assertSame(['archived', 'bcc', 'old', 'sent'], $subjects);
+        $bcc = array_values(array_filter($mail->getHistory(), static fn (MailSummary $entry): bool => $entry->subject === 'bcc'))[0];
+        self::assertSame(['alias-b@example.org'], $bcc->bcc);
+        self::assertSame('Full Bcc body', $mail->loadPrevious($bcc->id)->getContent());
+
+        // Die nächste Analyse liest neue Mails und berücksichtigt Aliasänderungen sofort.
+        $messages['Sent'][4] = [$headers('me@example.org', 'alias-b@example.org', 'new'), 'New sent body', []];
+
+        $mail = $analyzer->analyze(
+            $current, $client, 'incoming', knownContactEmails: ['alias-b@example.org'],
+            historyFolders: ['Archive'],
+        );
+        $subjects = array_column($mail->getHistory(), 'subject');
+        sort($subjects);
+        self::assertSame(['archived', 'bcc', 'new', 'sent'], $subjects);
+        self::assertArrayNotHasKey('scope', $mail->conversationSummary());
+        self::assertArrayNotHasKey('missingReferences', $mail->conversationSummary());
+
+        // Gleiche Message-ID mit anderem Inhalt ist keine harmlose Ordnerkopie.
+        $messages['Archive'][1][1] = 'Conflicting body';
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('Conflicting mailbox copies');
+        $analyzer->analyze(
+            $current, $client, 'incoming',
+            knownContactEmails: ['alias-a@example.org', 'alias-b@example.org'],
+            historyFolders: ['Archive'],
+        );
     }
 
-    public function testPreviewHistorySurvivesLoggerClonesAndResetsBetweenRuns(): void
+    public function testUnknownContactUsesOnlyCurrentMailWithoutImapHistoryOrAiAnalysis(): void
     {
-        // Der Cache liefert bekannte Analysen; weder Provider noch Mailbox werden aufgerufen.
-        $storage = $this->createMock(AutomationStorage::class);
-        $analysis = (new ContentAnalysis('Observed fixture', ''))->toArray();
-        $storage->method('metadataGet')->willReturnCallback(
-            static fn (string $scope, string $scopeId, string $key, mixed $default = null): mixed =>
-                $scope === 'ai-analysis' ? $analysis : $default,
-        );
-        $storage->method('metadataAll')->willReturn([]);
-        $storage->expects(self::never())->method('metadataSet');
-        $client = new MailClient(
-            $this->createStub(SyncTransport::class), 'preview-account', from: 'me@example.org',
-        );
-        $analyzer = new MailAnalyzer();
-        $logger = PhoreLogger::GetInstance();
-        $previous = (new Email(
-            from: 'me@example.org', to: 'user@example.org', subject: 'Prior correspondence',
-        ))->withMarkdown('Observed earlier Sent body');
-        $incoming = (new Email(
-            from: 'user@example.org', to: 'me@example.org', subject: 'New independent thread',
-        ))->withMarkdown('Current incoming body');
+        $transport = $this->createMock(SyncTransport::class);
+        $transport->expects(self::never())->method('select');
+        $client = new MailClient($transport, 'unknown-contact', from: 'me@example.org');
+        $original = (new Email(from: 'unknown@example.org', to: 'me@example.org', subject: 'Initial contact'))
+            ->withMarkdown('Complete source, no cached interpretation.');
+        $mail = (new MailAnalyzer())->analyze($original, $client, 'incoming');
 
-        $analyzer->withDefaultLogger($logger->scope('sent'))->analyze(
-            $previous, $client, $storage, 'outgoing', persist: false,
-            knownContactEmails: ['user@example.org'],
-        );
-        $mail = $analyzer->withDefaultLogger($logger->scope('inbox'))->analyze(
-            $incoming, $client, $storage, 'incoming', persist: false,
-            knownContactEmails: ['user@example.org'],
-        );
-        self::assertSame(['Prior correspondence'], array_column($mail->getHistory(), 'subject'));
-        self::assertSame('Observed earlier Sent body', $mail->getHistory()[0]->content);
-
-        $analyzer->resetPreviewHistory();
-        $mail = $analyzer->withDefaultLogger($logger->scope('next-run'))->analyze(
-            $incoming, $client, $storage, 'incoming', persist: false,
-            knownContactEmails: ['user@example.org'],
-        );
         self::assertSame([], $mail->getHistory());
+        self::assertSame('Complete source, no cached interpretation.', $mail->getContent());
+        self::assertTrue($mail->metadata->complete);
+        self::assertStringStartsWith('Body excerpt: ', $mail->getSummary());
+    }
+
+    public function testContextByteLimitFailsInsteadOfTruncatingSource(): void
+    {
+        $client = new MailClient($this->createStub(SyncTransport::class), 'body-limit', from: 'me@example.org');
+        $original = (new Email(from: 'user@example.org', to: 'me@example.org'))->withMarkdown('Too long');
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('body byte limit exceeded');
+        (new MailAnalyzer(maxTextBytes: 3))->analyze($original, $client, 'incoming');
     }
 
     public function testClassLevelAiConditionIsRegistered(): void
@@ -389,31 +301,6 @@ final class AiMailActionsTest extends TestCase
         self::assertSame('mail-1', $draft->getId());
     }
 
-    public function testConversationScopeStoresMetadataAndFilesThroughInterface(): void
-    {
-        $store = new MemoryConversationStore();
-        $scope = new ConversationScope('applicant:test@example.org', $store);
-
-        $scope->set('stage', 'profile');
-        $file = $scope->putFile(
-            'profile.md',
-            '# Profile',
-            'text/markdown',
-        );
-
-        self::assertSame('profile', $scope->get('stage'));
-        self::assertTrue($scope->hasFile('profile.md'));
-        self::assertSame(
-            '# Profile',
-            $scope->getFile('profile.md')?->content,
-        );
-        self::assertSame(
-            $file->modifiedAt,
-            $scope->fileModifiedAt('profile.md'),
-        );
-        self::assertSame(9, $scope->files()['profile.md']->size);
-    }
-
     public function testAiMailIsAiContentWithSummaryAndAttachments(): void
     {
         $mail = $this->mailContent();
@@ -458,48 +345,12 @@ final class AiMailActionsTest extends TestCase
         );
     }
 
-    private function historySummary(string $id, array $overrides = []): MailSummary
-    {
-        return MailSummary::fromArray([
-            'id' => $id,
-            'messageId' => '<' . $id . '@example.org>',
-            'subject' => $id,
-            'from' => ['user@example.org'],
-            'to' => ['me@example.org'],
-            'cc' => [],
-            'date' => '2026-01-01T09:00:00+00:00',
-            'observedAt' => '2026-01-01T12:00:00+00:00',
-            'direction' => 'incoming',
-            'references' => [],
-            'inReplyTo' => null,
-            'content' => 'Observed body: ' . $id,
-            'summary' => 'Observed message: ' . $id,
-            'attachments' => [],
-            'complete' => true,
-            ...$overrides,
-        ]);
-    }
-
-    private function storeObserved(
-        SqliteStorage $storage,
-        MailSummary $message,
-        string $account = 'account',
-        string $policy = 'policy',
-    ): void {
-        $storage->metadataSet('ai-history', $account, $message->id, [
-            'policy' => $policy,
-            'summary' => $message->toArray(),
-        ]);
-    }
-
     private function mailContent(
         ?string $id = null,
         array $aliases = [],
         string $instructions = '',
     ): AiMail
     {
-        $store = new MemoryConversationStore();
-        $scope = new ConversationScope('thread-1', $store);
         $previous = new MailSummary(
             id: 'previous',
             messageId: '<previous@example.org>',
@@ -553,9 +404,6 @@ final class AiMailActionsTest extends TestCase
             attachments: [$attachment],
             conversationAttachments: [$attachment],
             history: [$previous],
-            missingReferences: [],
-            conversation: $scope,
-            scopeStore: $store,
             id: $id,
             aliases: $aliases,
             instructions: $instructions,

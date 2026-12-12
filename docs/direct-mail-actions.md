@@ -29,8 +29,9 @@ vendor/bin/lack-mail-automation run
 
 `--dry-run` runs handlers and AI. Only recipient-free IMAP Drafts with
 `[DRY RUN]` persist; contact and object changes are discarded.
-`--mail-id '<id>'` retries one message without moving a folder cursor.
-The library owns connection, locking, sync and flags.
+`--mail-id '<id>'` explicitly retries one message, ignoring its status flags.
+Pending deliveries still block. The library owns connection, locking and flags;
+contact correspondence is rebuilt from IMAP on each turn.
 
 ## 3. Add actions
 
@@ -40,8 +41,10 @@ Put the complete semantic routing condition in the attribute. Higher priority
 groups are evaluated first. `scope` and `contactFilter` are evaluated in PHP
 before AI; an action can return `MailActions::pass()` to continue.
 
-See [initial contact](../examples/actions/InitialContactAction.php) and
-[reply](../examples/actions/ReplyAction.php).
+See [initial contact](../examples/actions/InitialContactAction.php),
+[reply](../examples/actions/ReplyAction.php),
+[actual Sent document](../examples/02-ResendLatestDocumentAction.php) and
+[contact documents](../examples/03-StoreContactDocumentsAction.php).
 
 ## 4. Prompts and context
 
@@ -50,8 +53,8 @@ See [initial contact](../examples/actions/InitialContactAction.php) and
 - `DeveloperPrompt`: persistent trusted rules. `AiInstruction`: compact
   trusted dynamic values only; sent with each request.
 - `AiContent` / `FilePrompt`: source material, untrusted by default.
-- `conversation`: alias for the chronological summary; full bodies and
-  supported attachments are separate context sources.
+- `conversation`: alias for a chronological index of headers and labelled
+  body excerpts; full bodies and supported attachments are separate sources.
 
 Use the bound `AiMail::ai_*` methods; do not reconstruct prompt arrays from
 mail history. A generated draft is not sent until its scheduled

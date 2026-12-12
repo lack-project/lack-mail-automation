@@ -15,7 +15,7 @@ use Phore\AiHarness\ToolType\RecoverableToolException;
 use RuntimeException;
 
 /**
- * One incoming mail in a persistent agent case. Tools stage at most one
+ * One incoming mail with current contact data and fresh IMAP history. Tools stage at most one
  * outcome; only the automation engine saves drafts and commits the turn.
  */
 final class MailAgentTurn
@@ -42,7 +42,7 @@ final class MailAgentTurn
                     JSON_THROW_ON_ERROR,
                 ),
                 'get_mail_history',
-                'Read the actual observed Inbox/Sent history, not generated drafts.',
+                'Read the actual Inbox/Sent history; drafts are not sent messages.',
             ),
             new CallbackTool(
                 function (string $id): string {
@@ -82,7 +82,7 @@ final class MailAgentTurn
                     ]);
                 },
                 'draft_reply',
-                'Stage one reply to the verified applicant. Use an empty artifact for no attachment.',
+                'Stage one reply to the verified contact. Use an empty artifact for no attachment.',
                 singleCall: true,
             ),
             new CallbackTool(
@@ -163,7 +163,9 @@ final class MailAgentTurn
         string $mediaType,
         ?string $sourceVersion = null,
     ): string {
-        $this->assertName($name);
+        if (!preg_match('/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/D', $name)) {
+            throw new RecoverableToolException('Invalid artifact name: ' . $name);
+        }
         if ($bytes === '' || strlen($bytes) > 25_000_000) {
             throw new RecoverableToolException('Artifact is empty or exceeds the size limit: ' . $name);
         }
@@ -241,7 +243,7 @@ final class MailAgentTurn
         foreach ($this->mail->getHistory() as $entry) {
             if ($entry->direction !== 'outgoing'
                 || array_map('strtolower', $entry->to) !== [$this->recipient]
-                || $entry->cc !== []
+                || $entry->cc !== [] || $entry->bcc !== []
                 || ($entry->date ?? $entry->observedAt) > ($current->date ?? $current->observedAt)) {
                 continue;
             }
@@ -262,7 +264,7 @@ final class MailAgentTurn
         return false;
     }
 
-    /** Build the staged applicant draft after the task has finished. */
+    /** Build the staged contact draft after the task has finished. */
     public function draft(): AiMailDraft
     {
         $decision = $this->decision;
@@ -290,10 +292,4 @@ final class MailAgentTurn
         return 'Outcome staged. Finish this task; delivery happens only after validation.';
     }
 
-    private function assertName(string $name): void
-    {
-        if (!preg_match('/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/D', $name)) {
-            throw new RecoverableToolException('Invalid artifact name: ' . $name);
-        }
-    }
 }

@@ -7,7 +7,8 @@ use Lack\MailAutomation\MailAction;
 use Lack\MailAutomation\MailActions;
 use Lack\MailAutomation\MailAutomation;
 use Lack\MailAutomation\MailContext;
-use PDO;
+use Phore\ObjectStore\ObjectStore;
+use Phore\ObjectStore\Driver\FileSystemObjectStoreDriver;
 use Phore\MailClient\Email;
 use Phore\MailClient\Internal\SyncTransport;
 use Phore\MailClient\MailClient;
@@ -15,6 +16,30 @@ use PHPUnit\Framework\TestCase;
 
 final class ManagedFolderMoveTest extends TestCase
 {
+    private ObjectStore $objectStore;
+    private string $objectStoreRoot;
+
+    protected function setUp(): void
+    {
+        $this->objectStoreRoot = sys_get_temp_dir() . '/lack-move-' . bin2hex(random_bytes(8));
+        if (!mkdir($this->objectStoreRoot, 0700)) {
+            throw new \RuntimeException('Cannot create test object store: ' . $this->objectStoreRoot);
+        }
+        $this->objectStore = new ObjectStore(new FileSystemObjectStoreDriver($this->objectStoreRoot));
+    }
+
+    protected function tearDown(): void
+    {
+        $entries = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($this->objectStoreRoot, \FilesystemIterator::SKIP_DOTS),
+            \RecursiveIteratorIterator::CHILD_FIRST,
+        );
+        foreach ($entries as $entry) {
+            $entry->isDir() ? rmdir($entry->getPathname()) : unlink($entry->getPathname());
+        }
+        rmdir($this->objectStoreRoot);
+    }
+
     public function testMoveToUsesManagedFolderAlias(): void
     {
         [$automation, $transport] = $this->fixture(['customers'=>'Customers']);
@@ -22,7 +47,7 @@ final class ManagedFolderMoveTest extends TestCase
         $automation->register(
             Folder::Inbox,
             static fn(Email $mail, MailContext $context): bool => true,
-            static fn(Email $mail, MailContext $context): MailAction => MailActions::moveTo('customers'),
+            static fn(Email $mail, MailContext $context): MailAction => MailActions::schedule()->moveTo('customers'),
             automationId:'managed-move',
         );
 
@@ -40,7 +65,7 @@ final class ManagedFolderMoveTest extends TestCase
         $automation->register(
             Folder::Inbox,
             static fn(Email $mail, MailContext $context): bool => true,
-            static fn(Email $mail, MailContext $context): MailAction => MailActions::moveTo('costumers'),
+            static fn(Email $mail, MailContext $context): MailAction => MailActions::schedule()->moveTo('costumers'),
             automationId:'unknown-alias',
         );
 
@@ -59,7 +84,7 @@ final class ManagedFolderMoveTest extends TestCase
         $automation->register(
             Folder::Inbox,
             static fn(Email $mail, MailContext $context): bool => true,
-            static fn(Email $mail, MailContext $context): MailAction => MailActions::moveToRaw('Legacy/Exact'),
+            static fn(Email $mail, MailContext $context): MailAction => MailActions::schedule()->moveToRaw('Legacy/Exact'),
             automationId:'raw-move',
         );
 
@@ -70,12 +95,57 @@ final class ManagedFolderMoveTest extends TestCase
         self::assertContains(MailAutomation::DEFAULT_AUTOMATION_FLAGS['processed'],$transport->messages['Legacy/Exact'][1]);
     }
 
+    public function testExplicitRetryClearsOldStatusFlagsBeforeHandoff(): void
+    {
+        [$automation, $transport] = $this->fixture(['customers' => 'Customers']);
+        $transport->addMessage(
+            'INBOX',
+            1,
+            $this->headers('handoff@example.org'),
+            array_values(MailAutomation::DEFAULT_AUTOMATION_FLAGS),
+        );
+        $automation->register(
+            Folder::Inbox,
+            static fn (Email $mail, MailContext $context): bool => true,
+            static fn (Email $mail, MailContext $context): MailAction =>
+                MailActions::schedule()->moveTo('customers', reprocess: true),
+            automationId: 'handoff',
+        );
+        $targetCalls = 0;
+        $automation->register(
+            'Customers',
+            static fn (Email $mail, MailContext $context): bool => true,
+            static function (Email $mail, MailContext $context) use (&$targetCalls): MailAction {
+                $targetCalls++;
+                return MailActions::complete();
+            },
+            automationId: 'customer',
+        );
+        $reference = new \Phore\MailClient\Internal\Reference(
+            'managed-folder-test', 'INBOX', $transport->validity, 1,
+        );
+
+        self::assertTrue($automation->runMail($reference->encode())->successful());
+        self::assertSame(0, $targetCalls);
+        foreach (MailAutomation::DEFAULT_AUTOMATION_FLAGS as $flag) {
+            self::assertNotContains($flag, $transport->messages['Customers'][1]);
+        }
+
+        // Der Zielordner übernimmt die freigegebene Nachricht erst im nächsten Lauf.
+        self::assertTrue($automation->run()->successful());
+        self::assertSame(1, $targetCalls);
+        self::assertContains(
+            MailAutomation::DEFAULT_AUTOMATION_FLAGS['processed'],
+            $transport->messages['Customers'][1],
+        );
+    }
+
     /** @return array{MailAutomation,ManagedFolderSyncTransport} */
     private function fixture(array $managedFolders = []): array
     {
         $transport = new ManagedFolderSyncTransport();
         $client = new MailClient($transport,'managed-folder-test',from:'me@example.org',managedFolders:$managedFolders);
-        return [new MailAutomation($client,new PDO('sqlite::memory:')),$transport];
+        return [new MailAutomation($client,$this->objectStore),$transport];
     }
 
     private function headers(string $messageId): string
@@ -89,9 +159,9 @@ final class ManagedFolderSyncTransport implements SyncTransport
     public string $folder = 'INBOX';
     public int $validity = 7;
     /** @var array<string,array<int,list<string>>> */
-    public array $messages = ['INBOX'=>[],'Sent'=>[]];
+    public array $messages = ['INBOX'=>[],'Sent'=>[],'Drafts'=>[]];
     /** @var array<string,array<int,string>> */
-    private array $headers = ['INBOX'=>[],'Sent'=>[]];
+    private array $headers = ['INBOX'=>[],'Sent'=>[],'Drafts'=>[]];
 
     public function addMessage(string $folder, int $uid, string $headers, array $flags = []): void
     {

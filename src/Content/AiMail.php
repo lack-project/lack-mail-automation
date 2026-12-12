@@ -5,9 +5,6 @@ declare(strict_types=1);
 namespace Lack\MailAutomation\Content;
 
 use DateTimeImmutable;
-use Lack\MailAutomation\Analysis\ConversationScope;
-use Lack\MailAutomation\Analysis\ConversationStore;
-use Lack\MailAutomation\MailAction;
 use Lack\MailAutomation\MailActions;
 use Phore\AiHarness\AiContext;
 use Phore\AiHarness\Content\AiContent;
@@ -21,94 +18,10 @@ use Phore\AiHarness\PromptType\PromptType;
 use Phore\MailClient\Attachment;
 use Phore\MailClient\Email;
 
-final readonly class ResponseMailDraft
-{
-    public function __construct(
-        public bool $answerable,
-        public string $markdown,
-        public string $reason,
-    ) {
-    }
-}
-
-final readonly class GeneratedMailDraft
-{
-    public function __construct(
-        public bool $answerable,
-        public string $to,
-        public string $subject,
-        public string $markdown,
-        public string $reason,
-    ) {
-    }
-}
-
-final readonly class MailSummary
-{
-    public function __construct(
-        public string $id,
-        public ?string $messageId,
-        public string $subject,
-        public array $from,
-        public array $to,
-        public array $cc,
-        public ?DateTimeImmutable $date,
-        public DateTimeImmutable $observedAt,
-        public string $direction,
-        public array $references,
-        public ?string $inReplyTo,
-        public string $content,
-        public string $summary,
-        public array $attachments,
-        public bool $complete,
-        public ?string $serverId = null,
-    ) {
-    }
-
-    public function toArray(): array
-    {
-        $data = get_object_vars($this);
-        $data['date'] = $this->date?->format('Y-m-d\TH:i:s.uP');
-        $data['observedAt'] = $this->observedAt->format('Y-m-d\TH:i:s.uP');
-
-        return $data;
-    }
-
-    public static function fromArray(array $data): self
-    {
-        $data['date'] = $data['date'] === null ? null : new DateTimeImmutable($data['date']);
-        $data['observedAt'] = new DateTimeImmutable($data['observedAt']);
-        $data['content'] ??= '';
-        unset($data['classification']);
-
-        return new self(...$data);
-    }
-
-    public function summaryData(): array
-    {
-        return [
-            'id' => $this->id,
-            'messageId' => $this->messageId,
-            'subject' => $this->subject,
-            'from' => $this->from,
-            'to' => $this->to,
-            'cc' => $this->cc,
-            'date' => $this->date?->format(DATE_ATOM),
-            'observedAt' => $this->observedAt->format(DATE_ATOM),
-            'direction' => $this->direction,
-            'references' => $this->references,
-            'inReplyTo' => $this->inReplyTo,
-            'summary' => $this->summary,
-            'attachments' => $this->attachments,
-            'complete' => $this->complete,
-        ];
-    }
-}
-
 /**
- * AI-native representation of one target mail and its observed conversation.
+ * AI-native representation of one target mail and its freshly loaded contact correspondence.
  *
- * The bound context starts with a compact conversation summary. Full historic
+ * The bound context starts with headers and labelled body excerpts. Full historic
  * mail bodies and supported attachments are registered as AiContent sources so
  * consumers can query or transform them without rebuilding prompt arrays.
  */
@@ -119,16 +32,16 @@ readonly class AiMail extends AiContent
     public array $from;
     public array $to;
     public array $cc;
+    public array $bcc;
     public ?string $messageId;
 
     /**
      * @param list<AiDocument> $attachments Current-mail attachments.
      * @param list<AiDocument> $conversationAttachments Current and historical attachments.
-     * @param list<MailSummary> $history Earlier observed messages.
-     * @param list<string> $missingReferences Missing message references.
+     * @param list<MailSummary> $history Other messages freshly loaded for the current contact.
      * @param array<string,mixed> $aiOptions Shared AI Harness options.
      * @param \Closure(MailSummary):AiMail|null $historyLoader Historical message loader.
-     * @example $mail = $analyzer->analyze($email, $client, $storage, 'incoming');
+     * @example $mail = $analyzer->analyze($email, $client, 'incoming');
      * @see \Lack\MailAutomation\Analysis\MailAnalyzer::analyze()
      */
     public function __construct(
@@ -137,9 +50,6 @@ readonly class AiMail extends AiContent
         protected array $attachments,
         protected array $conversationAttachments,
         protected array $history,
-        public array $missingReferences,
-        protected ConversationScope $conversation,
-        protected ConversationStore $scopeStore,
         protected array $aiOptions = [],
         protected ?\Closure $historyLoader = null,
         ?AiContext $context = null,
@@ -147,13 +57,13 @@ readonly class AiMail extends AiContent
         ?string $id = null,
         array $aliases = [],
         string $instructions = '',
-        protected ?string $accountId = null,
     ) {
         $this->subject = $metadata->subject;
         $this->date = $metadata->date;
         $this->from = $metadata->from;
         $this->to = $metadata->to;
         $this->cc = $metadata->cc;
+        $this->bcc = $metadata->bcc;
         $this->messageId = $metadata->messageId;
 
         $prepared = $context ?? new AiContext(
@@ -248,36 +158,6 @@ readonly class AiMail extends AiContent
         throw new \OutOfBoundsException('Message is not part of this conversation: ' . $id);
     }
 
-    public function scope(): ConversationScope
-    {
-        return $this->conversation;
-    }
-
-    public function scopeFor(string $id): ConversationScope
-    {
-        return new ConversationScope($id, $this->scopeStore);
-    }
-
-    /**
-     * Account- and recipient-scoped job metadata, e.g. a lead seed before
-     * the first applicant message establishes a mail thread.
-     * @throws \LogicException If the source was not analyzed in a mailbox.
-     * @example $mail->recipientScope('application', 'lead@example.org')->get('seed');
-     * @see self::scopeFor()
-     */
-    public function recipientScope(string $jobId, string $recipient): ConversationScope
-    {
-        $recipient = strtolower(trim($recipient));
-        if ($this->accountId === null || trim($jobId) === ''
-            || !filter_var($recipient, FILTER_VALIDATE_EMAIL)) {
-            throw new \LogicException('Recipient scope requires an analyzed account, job ID and valid recipient.');
-        }
-        return $this->scopeFor(hash(
-            'sha256',
-            $this->accountId . "\0mail-agent-recipient\0" . $jobId . "\0" . $recipient,
-        ));
-    }
-
     /**
      * Return the compact summary index used as the first AI source.
      *
@@ -299,19 +179,18 @@ readonly class AiMail extends AiContent
 
         return [
             'targetMessageId' => $this->metadata->id,
-            'missingReferences' => $this->missingReferences,
             'messages' => array_map(
                 static fn (MailSummary $item): array => $item->summaryData(),
                 $messages,
             ),
-            'scope' => $this->conversation->snapshot(),
         ];
     }
 
     /**
      * Generate a reply draft from the bound AI context.
      *
-     * The returned AiMailDraft extends AiMail and is not sent until send() is called.
+     * The returned AiMailDraft extends AiMail. send()/draft() schedule delivery;
+     * MailAutomation executes the returned action.
      *
      * @param string|PromptType|array<int,string|PromptType> $prompt Trusted application prompt.
      * @param array<string,mixed> $options Per-call AI Harness options.
@@ -319,7 +198,7 @@ readonly class AiMail extends AiContent
      * @param list<string> $aliases Optional prompt aliases.
      * @param string $instructions Content-specific handling instructions.
      * @return AiMailDraft Generated reply draft.
-     * @example return $mail->ai_reply(new PromptFile(__DIR__ . '/_prompts/reply.md'))->send();
+     * @example return $mail->ai_reply('Answer using the contact history.')->draft();
      * @see AiMailDraft::send()
      */
     public function ai_reply(
@@ -353,7 +232,7 @@ readonly class AiMail extends AiContent
      *
      * When $to is null, the trusted application prompt must identify the
      * recipient from the supplied conversation. The generated mail remains an
-     * AiMailDraft until send() is called.
+     * AiMailDraft; send()/draft() only schedule its delivery.
      *
      * @param string|PromptType|array<int,string|PromptType> $prompt Trusted application prompt.
      * @param string|array|null $to Fixed recipient or null for AI extraction.
@@ -391,6 +270,7 @@ readonly class AiMail extends AiContent
             $answerable = false;
         }
         if (is_array($resolvedTo)) {
+            $answerable = $answerable && $resolvedTo !== [];
             foreach ($resolvedTo as $recipient) {
                 if (!is_string($recipient) || filter_var($recipient, FILTER_VALIDATE_EMAIL) === false) {
                     $answerable = false;
@@ -430,7 +310,7 @@ readonly class AiMail extends AiContent
      * @param string $instructions Content-specific handling instructions.
      * @return AiMailDraft Generated forward draft.
      * @example return $mail->ai_forward('office@example.org', $prompt)->attach($pdf)->send();
-     * @see ai_mail()
+     * @see self::ai_mail()
      */
     public function ai_forward(
         string|array $to,
@@ -441,7 +321,7 @@ readonly class AiMail extends AiContent
         array $aliases = [],
         string $instructions = '',
     ): AiMailDraft {
-        $draft = $this->ai_mail(
+        return $this->ai_mail(
             $prompt,
             to: $to,
             subject: $subject,
@@ -449,31 +329,18 @@ readonly class AiMail extends AiContent
             id: $id,
             aliases: $aliases,
             instructions: $instructions,
-        );
-
-        return new AiMailDraft(
-            source: $this,
-            markdown: $draft->rawData,
-            mode: AiMailDraft::MODE_FORWARD,
-            draftTo: $draft->draftTo,
-            draftSubject: $draft->draftSubject,
-            answerable: $draft->answerable,
-            reason: $draft->reason,
-            id: $draft->getId(),
-            aliases: $draft->getAliases(),
-            instructions: $draft->getInstructions(),
-        );
+        )->asForward();
     }
 
     /**
      * Schedule a direct reply with AI Harness document attachments.
      *
      * @param list<AiDocument> $attachments Attachments to send.
-     * @return MailAction Scheduled reply.
+     * @return MailActions Scheduled reply.
      * @example return $mail->reply('See attachment.', [$markdownDocument]);
      * @see AiDocument
      */
-    public function reply(string $markdown, array $attachments = []): MailAction
+    public function reply(string $markdown, array $attachments = []): MailActions
     {
         return MailActions::schedule()->sendReply(
             $markdown,
@@ -505,9 +372,6 @@ readonly class AiMail extends AiContent
             attachments: $this->attachments,
             conversationAttachments: $this->conversationAttachments,
             history: $this->history,
-            missingReferences: $this->missingReferences,
-            conversation: $this->conversation,
-            scopeStore: $this->scopeStore,
             aiOptions: $this->aiOptions,
             historyLoader: $this->historyLoader,
             context: $context,
@@ -515,7 +379,6 @@ readonly class AiMail extends AiContent
             id: $id,
             aliases: $this->getAliases(),
             instructions: $this->getInstructions(),
-            accountId: $this->accountId,
         );
     }
 
@@ -531,8 +394,8 @@ readonly class AiMail extends AiContent
     }
 
     /**
-     * Current message and actual observed history index as per-turn sources.
-     * Full historic bodies and attachments are available via case tools.
+     * Current message and actual contact history index as per-turn sources.
+     * Complete historic bodies and attachments are available via case tools.
      * @return list<PromptType>
      * @example $context->task([...$mail->agentSources(), 'Process current mail.']);
      * @see self::conversationSummary()

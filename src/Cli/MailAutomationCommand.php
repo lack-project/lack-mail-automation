@@ -18,8 +18,8 @@ final class MailAutomationCommand
      * Run the configured mail automation.
      *
      * The bootstrap must return one fully configured MailAutomation instance.
-     * Passing a mail ID reprocesses exactly that message without advancing a
-     * folder cursor.
+     * Passing a mail ID explicitly retries that message. Pending deliveries
+     * must be reconciled before they can be retried.
      *
      * @param bool $dryRun Run handlers and save recipient-free preview drafts only.
      * @param string|null $mailId Optional phore/mail-client message reference.
@@ -57,10 +57,10 @@ final class MailAutomationCommand
             : $automation->runMail($mailId, dryRun: $dryRun);
 
         $message = sprintf(
-            'processed=%d skipped=%d sent=%d errors=%d',
+            'processed=%d skipped=%d drafts=%d errors=%d',
             $report->processed,
             $report->skipped,
-            $report->indexedSent,
+            $report->draftsCreated,
             count($report->errors()),
         );
 
@@ -72,7 +72,6 @@ final class MailAutomationCommand
             'skipped' => $report->skipped,
             'actionRequired' => $report->actionRequired,
             'draftsCreated' => $report->draftsCreated,
-            'indexedSent' => $report->indexedSent,
             'errors' => count($report->errors()),
             'duration' => (hrtime(true) - $started) / 1e9,
         ]);

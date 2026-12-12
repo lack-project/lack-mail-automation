@@ -6,7 +6,6 @@ namespace Lack\MailAutomation\Analysis;
 
 use InvalidArgumentException;
 use Lack\MailAutomation\Agent\MailAgentAction;
-use Lack\MailAutomation\Attributes\OnFolderAutomation;
 use Lack\MailAutomation\Attributes\OnMailAction;
 use Lack\MailAutomation\Content\AiMail;
 use Lack\MailAutomation\Contact;
@@ -174,7 +173,7 @@ final class MailActionMatcher
         MailContext $context,
         array $excluded = [],
     ): ?string {
-        if (!$mail->metadata->complete || $mail->missingReferences !== []) {
+        if (!$mail->metadata->complete) {
             return null;
         }
         foreach ($mail->getHistory() as $entry) {
@@ -193,7 +192,7 @@ final class MailActionMatcher
                 continue;
             }
             $folder = $action['folder'] instanceof Folder
-                ? $action['folder']->resolve($context->mailbox->client)
+                ? $action['folder']->resolve($context->client)
                 : $action['folder'];
             if ($folder !== $context->folder || !$this->eligible($action, $context)) {
                 continue;
@@ -231,12 +230,12 @@ final class MailActionMatcher
     {
         $contact = $context->contact;
         if ($action['scope'] === 'unknown') {
-            return $contact === null && !$context->contactResolution->needsReview();
+            return $contact === null && !$context->contactAmbiguous;
         }
         if ($action['scope'] !== 'contact') {
             return true;
         }
-        if ($contact === null || $context->contactResolution->needsReview()) {
+        if ($contact === null || $context->contactAmbiguous) {
             return false;
         }
         $data = $contact->getData();
@@ -265,7 +264,7 @@ final class MailActionMatcher
                 $name === AiMail::class => $mail,
                 $name === MailContext::class => $context,
                 $name === Contact::class => $context->contact,
-                $name === Contacts::class => $context->mailbox->contacts,
+                $name === Contacts::class => $context->contacts,
                 is_a($name, ContactData::class, true) => $context->contact?->getData(),
                 default => throw new InvalidArgumentException('Unsupported action parameter: ' . $parameter->getName()),
             };
@@ -277,7 +276,6 @@ final class MailActionMatcher
         return $args;
     }
 
-    #[OnFolderAutomation(Folder::Inbox, automationId: 'ai-mail-actions')]
     public function __invoke(
         Email $mail,
         MailContext $context,
@@ -312,11 +310,10 @@ final class MailActionMatcher
             if ($nextEmails !== $knownEmails) {
                 $content = $this->analyzer->withDefaultLogger($context->logger)->analyze(
                     $mail,
-                    $context->mailbox->client,
-                    $context->mailbox->storage,
+                    $context->client,
                     $context->direction,
-                    persist: !$context->dryRun,
                     knownContactEmails: $nextEmails,
+                    historyFolders: $context->historyFolders,
                 );
                 $context->mailContent = $content;
                 $knownEmails = $nextEmails;

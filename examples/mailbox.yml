@@ -1,0 +1,8 @@
+host: imap.example.org
+username: recruiting@example.org
+passwordFromSecretName: EXAMPLE_MAIL_PASSWORD
+from: Recruiting <recruiting@example.org>
+# Adjust these existing IMAP folders to the mailbox provider.
+incomingFolder: INBOX
+sentFolder: Sent
+draftsFolder: Drafts

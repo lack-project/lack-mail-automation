@@ -6,7 +6,6 @@ namespace Lack\MailAutomation\Content;
 
 use DateTimeImmutable;
 use InvalidArgumentException;
-use Lack\MailAutomation\MailAction;
 use Lack\MailAutomation\MailActions;
 use Phore\AiHarness\AiContext;
 use Phore\AiHarness\Content\AiDocument;
@@ -25,7 +24,7 @@ final readonly class AiMailDraft extends AiMail
     public const MODE_FORWARD = 'forward';
 
     /**
-     * @param string|array|null $to Recipient for new/forward mails.
+     * @param string|array|null $draftTo Recipient for new/forward mails.
      * @param list<string> $aliases Prompt aliases for the generated mail.
      * @param list<AiDocument> $draftAttachments Attachments queued with the draft.
      * @example $draft = $mail->ai_forward('office@example.org', $prompt)->setSubject('Profil');
@@ -91,9 +90,6 @@ final readonly class AiMailDraft extends AiMail
             attachments: $draftAttachments,
             conversationAttachments: $source->conversationAttachments,
             history: $source->history,
-            missingReferences: $source->missingReferences,
-            conversation: $source->conversation,
-            scopeStore: $source->scopeStore,
             aiOptions: $source->aiOptions,
             historyLoader: $source->historyLoader,
             context: $context ?? $source->ai_get_context(),
@@ -101,7 +97,6 @@ final readonly class AiMailDraft extends AiMail
             id: $generatedId,
             aliases: array_values(array_unique(['draft', ...$aliases])),
             instructions: $instructions,
-            accountId: $source->accountId,
         );
     }
 
@@ -159,7 +154,7 @@ final readonly class AiMailDraft extends AiMail
      * Delivery is executed by MailAutomation. The Sent folder remains the
      * source of truth for the resulting conversation history.
      */
-    public function send(): MailAction
+    public function send(): MailActions
     {
         if (!$this->answerable || trim($this->getContent()) === '') {
             return MailActions::actionRequired();
@@ -169,9 +164,9 @@ final readonly class AiMailDraft extends AiMail
     }
 
     /**
-     * Save the draft without sending it.
+     * Schedule saving the draft without sending it.
      */
-    public function draft(): MailAction
+    public function draft(): MailActions
     {
         if (!$this->answerable || trim($this->getContent()) === '') {
             return MailActions::actionRequired();

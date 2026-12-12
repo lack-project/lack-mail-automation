@@ -1,11 +1,17 @@
 {
   "name": "lack/mail-automation",
   "type": "library",
-  "description": "Stateful mailbox automation, contact resolution and rule processing on top of phore/mail-client.",
+  "description": "Contact-based mail automation with CardDAV, live IMAP correspondence and ObjectStore documents.",
   "license": "MIT",
   "repositories": [
-    {"type": "vcs", "url": "https://github.com/phore/phore-mailclient"},
-    {"type": "vcs", "url": "https://github.com/phore/phore-ai-harness"}
+    {
+      "type": "vcs",
+      "url": "https://github.com/phore/phore-mailclient"
+    },
+    {
+      "type": "vcs",
+      "url": "https://github.com/phore/phore-ai-harness"
+    }
   ],
   "require": {
     "php": ">=8.5",
@@ -16,8 +22,6 @@
     "mstilkerich/carddavclient": "^1.6",
     "sabre/vobject": "^4.5",
     "phore/objectstore": "dev-master",
-    "ext-pdo": "*",
-    "ext-pdo_sqlite": "*",
     "phore/ai-harness": "dev-main",
     "phore/cli2": "dev-main",
     "phore/filesystem": "*",
@@ -28,7 +32,9 @@
     "phpunit/phpunit": "^13.2"
   },
   "autoload": {
-    "classmap": ["src/"]
+    "psr-4": {
+      "Lack\\MailAutomation\\": "src/"
+    }
   },
   "autoload-dev": {
     "psr-4": {

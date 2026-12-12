@@ -4,9 +4,7 @@ declare(strict_types=1);
 
 namespace Lack\MailAutomation\Contact;
 
-use Lack\MailAutomation\AutomationStorage;
 use Lack\MailAutomation\Contact;
-use Lack\MailAutomation\ContactAlias;
 use MStilkerich\CardDavClient\Account;
 use MStilkerich\CardDavClient\AddressbookCollection;
 use MStilkerich\CardDavClient\Config;
@@ -15,41 +13,63 @@ use Sabre\VObject\Component\VCard;
 
 /**
  * CardDAV is the authoritative contact repository. One identity map and
- * change set per incoming mail; SQLite is used only for technical history.
+ * change set per incoming mail. The object store holds contact documents.
  */
 final class CardDavContactStore
 {
     private ?AddressbookCollection $book = null;
     private ?ObjectStore $backend = null;
-    private ?AutomationStorage $history = null;
+    private readonly string $url;
+    private readonly string $username;
     private VCardMapper $mapper;
     /** @var array<string,array{contact:Contact,card:VCard,uri:?string,etag:?string,before:?array}> */
     private array $loaded = [];
     private bool $active = false;
 
     /**
-     * @param string $url Exact address book collection URL (HTTPS).
-     * @param ObjectStore|\Closure():ObjectStore $storage Private document store, initialized lazily if a closure.
+     * Configure one address book and its private object store without connecting.
+     *
+     * The URL contains the username, percent-encoded when necessary. Passwords
+     * belong in a separate local file, read during check() or the first lookup.
+     * Only trailing CR/LF characters are removed from the file contents.
+     *
+     * @param string $url HTTPS collection URL, e.g. https://anna%40example.org@dav.example.org/contacts/.
+     * @param string $passwordFile Readable local file containing the CardDAV password.
+     * @param ObjectStore|\Closure():ObjectStore $storage Private store, initialized lazily if a closure.
      * @param class-string<ContactData> $dataClass Application DTO with initialized public fields.
-     * @example new CardDavContactStore($url, $user, $password, $store, ApplicantData::class)
-     * @see ContactData
+     * @throws \InvalidArgumentException For an invalid URL, empty file path or incompatible DTO.
+     * @example new CardDavContactStore($url, '/run/secrets/carddav-password', $store, ApplicantData::class)
+     * @see self::check()
      */
     public function __construct(
-        private readonly string $url,
-        private readonly string $username,
-        #[\SensitiveParameter] private readonly string $password,
+        #[\SensitiveParameter] string $url,
+        private readonly string $passwordFile,
         private readonly ObjectStore|\Closure $storage,
         private readonly string $dataClass = ContactData::class,
     ) {
         $parts = parse_url($url);
-        if (($parts['scheme'] ?? null) !== 'https' || empty($parts['host'])
-            || isset($parts['user']) || isset($parts['pass']) || isset($parts['query']) || isset($parts['fragment'])
-            || $username === '' || $password === '') {
-            throw new \InvalidArgumentException('Configure an HTTPS CardDAV collection URL and credentials.');
+        if ($parts === false || strtolower($parts['scheme'] ?? '') !== 'https'
+            || empty($parts['host']) || !isset($parts['user']) || $parts['user'] === ''
+            || isset($parts['pass']) || isset($parts['query']) || isset($parts['fragment'])) {
+            throw new \InvalidArgumentException(
+                'Configure an HTTPS CardDAV collection URL with a username and without a password, query or fragment.',
+            );
+        }
+        $username = rawurldecode($parts['user']);
+        if (preg_match('/[\x00-\x1f\x7f]/', $username)) {
+            throw new \InvalidArgumentException('CardDAV URL username contains control characters.');
+        }
+        if ($passwordFile === '') {
+            throw new \InvalidArgumentException('Configure a non-empty CardDAV password file path.');
         }
         if (!is_a($dataClass, ContactData::class, true)) {
-            throw new \InvalidArgumentException('Contact DTO must extend ContactData.');
+            throw new \InvalidArgumentException('Contact DTO must extend ContactData: ' . $dataClass);
         }
+
+        // Zugangsdaten getrennt halten: Requests und Fehlermeldungen nutzen die bereinigte URL.
+        $this->username = $username;
+        $this->url = 'https://' . $parts['host']
+            . (isset($parts['port']) ? ':' . $parts['port'] : '') . ($parts['path'] ?? '/');
         $this->mapper = new VCardMapper();
     }
 
@@ -92,7 +112,7 @@ final class CardDavContactStore
                 . '<d:current-user-privilege-set/></d:prop></d:propfind>',
             CURLOPT_HTTPHEADER => ['Depth: 0', 'Content-Type: application/xml; charset=UTF-8'],
             CURLOPT_USERNAME => $this->username,
-            CURLOPT_PASSWORD => $this->password,
+            CURLOPT_PASSWORD => $this->readPassword(),
             CURLOPT_HTTPAUTH => CURLAUTH_ANY,
             CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
@@ -191,7 +211,7 @@ final class CardDavContactStore
         $this->book(requireActiveUnit: false)->query([], ['UID', 'FN'], limit: 1);
 
         // Schreib-/Lesetest bleibt außerhalb sämtlicher Kontaktverzeichnisse.
-        $backend = $this->backend();
+        $backend = $this->objectStore();
         $key = 'mail-automation-check/' . bin2hex(random_bytes(16));
         $object = $backend->object($key);
         if ($object->exists()) {
@@ -219,12 +239,6 @@ final class CardDavContactStore
         if ($object->exists()) {
             throw new \RuntimeException('ObjectStore preflight could not remove its probe: ' . $key);
         }
-    }
-
-    /** @internal Technical history remains available to Contact::mailHistory(). */
-    public function bind(AutomationStorage $history): void
-    {
-        $this->history = $history;
     }
 
     /** @internal Start one message unit of work. */
@@ -393,7 +407,7 @@ final class CardDavContactStore
             $url = rtrim($this->url, '/') . '/';
             $this->book = new AddressbookCollection($url, new Account($url, [
                 'username' => $this->username,
-                'password' => $this->password,
+                'password' => $this->readPassword(),
             ]));
         }
         return $this->book;
@@ -417,22 +431,39 @@ final class CardDavContactStore
         return $contact;
     }
 
-    private function backend(): ObjectStore
+    /**
+     * Return the configured store shared by contact documents and the delivery journal.
+     *
+     * @internal The engine initializes the store lazily; contact actions use getStorage().
+     * @example $store = $contacts->objectStore();
+     * @see Contact::getStorage()
+     */
+    public function objectStore(): ObjectStore
     {
         return $this->backend ??= ($this->storage instanceof \Closure ? ($this->storage)() : $this->storage);
+    }
+
+    private function readPassword(): string
+    {
+        if (!is_file($this->passwordFile) || !is_readable($this->passwordFile)) {
+            throw new \RuntimeException('Cannot read CardDAV password file: ' . $this->passwordFile);
+        }
+        $contents = @file_get_contents($this->passwordFile);
+        if ($contents === false) {
+            throw new \RuntimeException('Reading CardDAV password file failed: ' . $this->passwordFile);
+        }
+        $password = rtrim($contents, "\r\n");
+        if ($password === '') {
+            throw new \RuntimeException('CardDAV password file is empty: ' . $this->passwordFile);
+        }
+        return $password;
     }
 
     private function makeContact(ContactData $data): Contact
     {
         return new Contact(
-            $data->uid,
-            $this->history ?? throw new \LogicException('CardDAV contact history is not bound.'),
-            $data->name,
-            $data->emailAddresses[0] ?? '',
-            array_map(static fn (string $email): ContactAlias => new ContactAlias($email, null, 'carddav'),
-                $data->emailAddresses),
             $data,
-            new ContactStorage(fn (): ObjectStore => $this->backend(), $data->uid),
+            new ContactStorage(fn (): ObjectStore => $this->objectStore(), $data->uid),
         );
     }
 }

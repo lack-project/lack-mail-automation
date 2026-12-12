@@ -4,14 +4,16 @@ namespace Lack\MailAutomation\Test;
 
 use Lack\MailAutomation\Analysis\HarnessLogAdapter;
 use Lack\MailAutomation\Cli\MailConsoleFormat;
-use Lack\MailAutomation\ContactResolutionStatus;
 use Lack\MailAutomation\DraftSender;
 use Lack\MailAutomation\Folder;
 use Lack\MailAutomation\MailAction;
 use Lack\MailAutomation\MailActions;
 use Lack\MailAutomation\MailAutomation;
 use Lack\MailAutomation\MailContext;
-use PDO;
+use Phore\ObjectStore\ObjectStore;
+use Phore\ObjectStore\Driver\FileSystemObjectStoreDriver;
+use Phore\ObjectStore\Driver\ObjectStoreDriver;
+use Phore\ObjectStore\Type\ObjectStoreObject;
 use Phore\AiHarness\Logging\LogEvent;
 use Phore\Log\Driver\PhoreConsoleLoggerDriver;
 use Phore\Log\LogLevelEnum;
@@ -23,7 +25,31 @@ use PHPUnit\Framework\TestCase;
 
 final class MailAutomationTest extends TestCase
 {
-    public function testCheckDoesNotProcessMailOrAdvanceCursors(): void
+    private ObjectStore $objectStore;
+    private string $objectStoreRoot;
+
+    protected function setUp(): void
+    {
+        $this->objectStoreRoot = sys_get_temp_dir() . '/lack-automation-' . bin2hex(random_bytes(8));
+        if (!mkdir($this->objectStoreRoot, 0700)) {
+            throw new \RuntimeException('Cannot create test object store: ' . $this->objectStoreRoot);
+        }
+        $this->objectStore = new ObjectStore(new FileSystemObjectStoreDriver($this->objectStoreRoot));
+    }
+
+    protected function tearDown(): void
+    {
+        $entries = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($this->objectStoreRoot, \FilesystemIterator::SKIP_DOTS),
+            \RecursiveIteratorIterator::CHILD_FIRST,
+        );
+        foreach ($entries as $entry) {
+            $entry->isDir() ? rmdir($entry->getPathname()) : unlink($entry->getPathname());
+        }
+        rmdir($this->objectStoreRoot);
+    }
+
+    public function testCheckDoesNotProcessMailOrLeaveProbeState(): void
     {
         [$automation, $transport] = $this->fixture();
         $transport->addMessage('INBOX', 1, $this->headers('person@example.org', 'me@example.org', 'check@example.org'));
@@ -43,18 +69,24 @@ final class MailAutomationTest extends TestCase
 
         self::assertSame(0, $calls);
         self::assertSame($before, $transport->messages);
-        self::assertNull($automation->storage()->cursor('INBOX'));
-        self::assertNull($automation->storage()->cursor('Sent'));
+        $objects = [];
+        $this->objectStore->walk(static function (ObjectStoreObject $object) use (&$objects): bool {
+            $objects[] = $object->getObjectId();
+            return true;
+        });
+        self::assertSame([], $objects);
     }
 
     public function testRunRejectsUnavailableStorageBeforeHandlingMail(): void
     {
         $transport = new TestSyncTransport();
         $transport->addMessage('INBOX', 1, $this->headers('person@example.org', 'me@example.org', 'blocked@example.org'));
-        $pdo = new PDO('sqlite::memory:');
+        $driver = $this->createStub(ObjectStoreDriver::class);
+        $driver->method('has')->willReturn(false);
+        $driver->method('put')->willThrowException(new \RuntimeException('ObjectStore write denied'));
         $automation = new MailAutomation(
             new MailClient($transport, 'check-failure', from: 'me@example.org'),
-            $pdo,
+            new ObjectStore($driver),
         );
         $calls = 0;
         $automation->register(
@@ -66,18 +98,16 @@ final class MailAutomationTest extends TestCase
             },
             automationId: 'preflight',
         );
-        $pdo->exec('PRAGMA query_only = ON');
 
         try {
             $automation->run();
             self::fail('The run must reject inaccessible storage before processing.');
         } catch (\RuntimeException $error) {
-            self::assertStringContainsString('SQLite preflight failed', $error->getMessage());
+            self::assertStringContainsString('ObjectStore write denied', $error->getMessage());
         }
 
         self::assertSame(0, $calls);
         self::assertSame([], $transport->messages['INBOX'][1]);
-        self::assertNull($automation->storage()->cursor('INBOX'));
     }
 
     public function testNormalIncomingFlowRunsRuleAndMarksMessageProcessed(): void
@@ -96,7 +126,8 @@ final class MailAutomationTest extends TestCase
             static function (Email $mail, MailContext $context) use (&$calls): MailAction {
                 $calls++;
                 self::assertSame('incoming', $context->direction);
-                self::assertSame(ContactResolutionStatus::Unknown, $context->contactResolution->status);
+                self::assertNull($context->contact);
+                self::assertFalse($context->contactAmbiguous);
                 return MailActions::schedule()->addFlag('classified');
             },
             automationId: 'normal-flow',
@@ -117,7 +148,7 @@ final class MailAutomationTest extends TestCase
         self::assertSame(1, $calls);
     }
 
-    public function testSingleRunProcessesNextMessageWithoutLosingCursorEvents(): void
+    public function testSingleRunProcessesTheNextUnprocessedMessage(): void
     {
         [$automation, $transport] = $this->fixture();
         $transport->addMessage('Sent', 1, $this->headers(
@@ -146,7 +177,7 @@ final class MailAutomationTest extends TestCase
 
         $first = $automation->run(singleRun: true);
         self::assertTrue($first->successful());
-        self::assertSame(1, $first->indexedSent);
+        self::assertSame([], $transport->messages['Sent'][1]);
         self::assertSame(1, $first->processed);
         self::assertSame(['<incoming-2@example.org>'], $calls);
         self::assertNotContains(MailAutomation::DEFAULT_AUTOMATION_FLAGS['processed'], $transport->messages['INBOX'][3]);
@@ -186,7 +217,6 @@ final class MailAutomationTest extends TestCase
         self::assertSame(1, $report->unmatched);
         self::assertSame(0, $report->draftsCreated);
         self::assertSame(['<dry-1@example.org>'], $seen);
-        self::assertNull($automation->storage()->cursor('INBOX'));
         self::assertSame([], $transport->messages['INBOX'][1]);
 
         $automation->run(dryRun: true, singleRun: true);
@@ -196,7 +226,7 @@ final class MailAutomationTest extends TestCase
         $automation->run(singleRun: true);
         self::assertSame([
             '<dry-1@example.org>', '<dry-1@example.org>',
-            '<dry-1@example.org>', '<dry-2@example.org>',
+            '<dry-1@example.org>', '<dry-1@example.org>',
         ], $seen);
     }
 
@@ -211,7 +241,7 @@ final class MailAutomationTest extends TestCase
             $logger = new PhoreLogger($driver);
             $transport = new TestSyncTransport();
             $client = new MailClient($transport, 'test-account', from: 'me@example.org');
-            $automation = new MailAutomation($client, new PDO('sqlite::memory:'), logger: $logger);
+            $automation = new MailAutomation($client, $this->objectStore, logger: $logger);
             foreach ([1, 2] as $uid) {
                 $transport->addMessage('INBOX', $uid, $this->headers(
                     from: 'customer@example.org',
@@ -315,7 +345,7 @@ final class MailAutomationTest extends TestCase
         );
     }
 
-    public function testDryRunIsVisibleInContextAndCanBeRepeatedWithoutCheckpoint(): void
+    public function testDryRunIsVisibleInContextAndCanBeRepeatedWithoutMarkingMail(): void
     {
         [$automation, $transport] = $this->fixture();
         $transport->addMessage('INBOX', 1, $this->headers(
@@ -340,10 +370,9 @@ final class MailAutomationTest extends TestCase
         self::assertSame(1, $automation->run(dryRun: true)->processed);
         self::assertSame(2, $calls);
         self::assertNotContains(MailAutomation::DEFAULT_AUTOMATION_FLAGS['processed'], $transport->messages['INBOX'][1]);
-        self::assertNull($automation->storage()->cursor('INBOX'));
     }
 
-    public function testDryRunCreatesRecipientFreeDraftAndRollsBackState(): void
+    public function testDryRunCreatesRecipientFreeDraftWithoutMarkingSource(): void
     {
         [$automation, $transport] = $this->fixture();
         $transport->addMessage('INBOX', 14, $this->headers(
@@ -355,8 +384,6 @@ final class MailAutomationTest extends TestCase
             Folder::Inbox,
             static fn(Email $mail, MailContext $context): bool => true,
             static function (Email $mail, MailContext $context): MailAction {
-                $context->createContact('customer@example.org', 'Preview');
-                $context->metadata->set('preview', true);
                 return MailActions::schedule()->sendReply('Preview answer');
             },
             automationId: 'preview-draft',
@@ -375,12 +402,10 @@ final class MailAutomationTest extends TestCase
         self::assertSame([], [...$draft->to(), ...$draft->cc(), ...$draft->bcc()]);
         self::assertStringContainsString('customer@example.org', $draft->body()->text());
         self::assertStringContainsString('Preview answer', $draft->body()->text());
-        self::assertNull($automation->storage()->contacts()->findByEmail('customer@example.org'));
-        self::assertNull($automation->storage()->cursor('INBOX'));
         self::assertNotContains(MailAutomation::DEFAULT_AUTOMATION_FLAGS['processed'], $transport->messages['INBOX'][14]);
     }
 
-    public function testVerifiedReplyCreatesContactAndAliasFromSentEvidence(): void
+    public function testReplyHeadersDoNotInventAContactOrAlias(): void
     {
         [$automation, $transport] = $this->fixture();
         $transport->addMessage('Sent', 5, $this->headers(
@@ -388,38 +413,31 @@ final class MailAutomationTest extends TestCase
             to: 'old-address@example.org',
             messageId: 'sent-1@example.org',
         ));
-
-        $seenStatus = null;
-        $automation->register(
-            Folder::Inbox,
-            static fn(Email $mail, MailContext $context): bool => true,
-            static function (Email $mail, MailContext $context) use (&$seenStatus): MailAction {
-                $seenStatus = $context->contactResolution->status;
-                return MailActions::complete();
-            },
-            automationId: 'reply-flow',
-        );
-
-        $initial = $automation->run();
-        self::assertTrue($initial->successful());
-        self::assertSame(1, $initial->indexedSent);
-
         $transport->addMessage('INBOX', 10, $this->headers(
             from: 'new-address@example.org',
             to: 'me@example.org',
             messageId: 'reply-1@example.org',
             inReplyTo: 'sent-1@example.org',
         ));
+        $calls = 0;
+        $automation->register(
+            Folder::Inbox,
+            static fn (Email $mail, MailContext $context): bool => true,
+            static function (Email $mail, MailContext $context) use (&$calls): MailAction {
+                $calls++;
+                self::assertNull($context->contact);
+                self::assertFalse($context->contactAmbiguous);
+                return MailActions::complete();
+            },
+            automationId: 'reply-flow',
+        );
 
-        $reply = $automation->run();
+        $report = $automation->run();
 
-        self::assertTrue($reply->successful());
-        self::assertSame(ContactResolutionStatus::ContactCreated, $seenStatus);
-        $byOldAddress = $automation->storage()->contacts()->findByEmail('old-address@example.org');
-        $byNewAddress = $automation->storage()->contacts()->findByEmail('new-address@example.org');
-        self::assertNotNull($byOldAddress);
-        self::assertNotNull($byNewAddress);
-        self::assertSame($byOldAddress->id, $byNewAddress->id);
+        self::assertTrue($report->successful());
+        self::assertSame(1, $calls);
+        self::assertSame(1, $report->processed);
+        self::assertSame([], $transport->messages['Sent'][5]);
     }
 
     public function testActionRequiredBlocksFurtherProcessingUntilFlagIsCleared(): void
@@ -438,8 +456,8 @@ final class MailAutomationTest extends TestCase
             static fn(Email $mail, MailContext $context): bool => true,
             static function (Email $mail, MailContext $context) use (&$calls): MailAction {
                 $calls++;
-                self::assertTrue($context->contactResolution->needsReview());
-                self::assertSame(ContactResolutionStatus::OutgoingMissing, $context->contactResolution->status);
+                self::assertNull($context->contact);
+                self::assertFalse($context->contactAmbiguous);
                 return MailActions::actionRequired();
             },
             automationId: 'missing-outgoing',
@@ -466,7 +484,7 @@ final class MailAutomationTest extends TestCase
         self::assertContains(MailAutomation::DEFAULT_AUTOMATION_FLAGS['actionRequired'], $transport->messages['INBOX'][2]);
     }
 
-    public function testUnmatchedMessageStaysUnprocessedAndFlagChangeRetriesIt(): void
+    public function testUnmatchedMessageIsRetriedWithoutAFlagChange(): void
     {
         [$automation, $transport] = $this->fixture();
         $transport->addMessage('INBOX', 4, $this->headers(
@@ -486,7 +504,7 @@ final class MailAutomationTest extends TestCase
                 $calls++;
                 return MailActions::complete();
             },
-            automationId: 'retry-after-flag-change',
+            automationId: 'retry-unmatched',
         );
 
         $first = $automation->run();
@@ -498,9 +516,6 @@ final class MailAutomationTest extends TestCase
         self::assertNotContains(MailAutomation::DEFAULT_AUTOMATION_FLAGS['processed'], $transport->messages['INBOX'][4]);
 
         $matches = true;
-        $transport->select('INBOX', true);
-        $transport->flag(4, '\\Flagged', true);
-
         $second = $automation->run();
 
         self::assertTrue($second->successful());
@@ -586,7 +601,7 @@ final class MailAutomationTest extends TestCase
             public ?Email $sent = null;
             public function send(Email $draft): void { $this->sent = $draft; }
         };
-        $automation = new MailAutomation($client, new PDO('sqlite::memory:'), sender: $sender);
+        $automation = new MailAutomation($client, $this->objectStore, sender: $sender);
         $transport->addMessage('INBOX', 13, $this->headers(
             from: 'customer@example.org',
             to: 'me@example.org',
@@ -603,6 +618,74 @@ final class MailAutomationTest extends TestCase
         self::assertNotNull($sender->sent);
         self::assertStringStartsWith('Sent answer', $sender->sent->body()->markdown());
         self::assertCount(0, $transport->messages['Drafts']);
+
+        $objects = [];
+        $this->objectStore->walk(static function (ObjectStoreObject $object) use (&$objects): bool {
+            $objects[] = $object->getObjectId();
+            return true;
+        });
+        self::assertSame([], $objects);
+    }
+
+    public function testUncertainDeliveryCannotBeRepeatedByExplicitRetry(): void
+    {
+        $transport = new TestSyncTransport();
+        $client = new MailClient($transport, 'test-account', from: 'me@example.org');
+        $sender = new class implements DraftSender {
+            public int $calls = 0;
+
+            public function send(Email $draft): void
+            {
+                $this->calls++;
+                throw new \RuntimeException('Delivery acknowledgement lost.');
+            }
+        };
+        $automation = new MailAutomation($client, $this->objectStore, sender: $sender);
+        $transport->addMessage('INBOX', 21, $this->headers(
+            from: 'customer@example.org',
+            to: 'me@example.org',
+            messageId: 'uncertain-send@example.org',
+        ));
+        $automation->register(
+            Folder::Inbox,
+            static fn (Email $mail, MailContext $context): bool => true,
+            static fn (Email $mail, MailContext $context): MailAction =>
+                MailActions::schedule()->sendReply('Answer'),
+            automationId: 'uncertain-send',
+        );
+
+        self::assertFalse($automation->run()->successful());
+        self::assertSame(1, $sender->calls);
+
+        // Auch nach einem Neustart darf ein Retry den unklaren Versand nicht wiederholen.
+        $retry = new MailAutomation(
+            new MailClient($transport, 'test-account', from: 'me@example.org'),
+            $this->objectStore,
+            sender: $sender,
+        );
+        $retry->register(
+            Folder::Inbox,
+            static fn (Email $mail, MailContext $context): bool => true,
+            static fn (Email $mail, MailContext $context): MailAction =>
+                MailActions::schedule()->sendReply('Answer'),
+            automationId: 'uncertain-send',
+        );
+        $reference = new \Phore\MailClient\Internal\Reference(
+            'test-account', 'INBOX', $transport->validity, 21,
+        );
+        $retry->runMail($reference->encode());
+        self::assertSame(1, $sender->calls);
+        self::assertNotContains(
+            MailAutomation::DEFAULT_AUTOMATION_FLAGS['processed'],
+            $transport->messages['INBOX'][21],
+        );
+
+        $objects = [];
+        $this->objectStore->walk(static function (ObjectStoreObject $object) use (&$objects): bool {
+            $objects[] = $object->getObjectId();
+            return true;
+        });
+        self::assertNotSame([], $objects);
     }
 
     /** @return array{MailAutomation, TestSyncTransport} */
@@ -610,8 +693,7 @@ final class MailAutomationTest extends TestCase
     {
         $transport = new TestSyncTransport();
         $client = new MailClient($transport, 'test-account', from: 'me@example.org');
-        return [new MailAutomation($client, new PDO('sqlite::memory:'),
-            contactResolver: new \Lack\MailAutomation\ReplyContactResolver(\Lack\MailAutomation\ThreadContactPolicy::Auto)), $transport];
+        return [new MailAutomation($client, $this->objectStore), $transport];
     }
 
     private function headers(

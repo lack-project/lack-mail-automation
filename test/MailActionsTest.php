@@ -4,7 +4,7 @@ namespace Lack\MailAutomation\Test;
 
 use Lack\MailAutomation\MailAction;
 use Lack\MailAutomation\MailActions;
-use Lack\MailAutomation\ScheduledMailActions;
+use Lack\MailAutomation\MailAutomation;
 use PHPUnit\Framework\TestCase;
 
 final class MailActionsTest extends TestCase
@@ -16,20 +16,20 @@ final class MailActionsTest extends TestCase
             ->moveTo('customers');
 
         self::assertInstanceOf(MailAction::class, $action);
-        self::assertInstanceOf(ScheduledMailActions::class, $action);
+        self::assertInstanceOf(MailActions::class, $action);
         self::assertSame([
             ['type'=>'addFlag','args'=>['customer']],
             ['type'=>'moveTo','args'=>['customers',false]],
         ], $action->items());
     }
 
-    public function testConvenienceFactoriesPrepopulateTheSameScheduleType(): void
+    public function testManagedAndRawMovesUseOneScheduleType(): void
     {
-        $move = MailActions::moveTo('customers', reprocess:true);
-        $raw = MailActions::moveToRaw('Legacy/Exact');
+        $move = MailActions::schedule()->moveTo('customers', reprocess:true);
+        $raw = MailActions::schedule()->moveToRaw('Legacy/Exact');
 
-        self::assertInstanceOf(ScheduledMailActions::class, $move);
-        self::assertInstanceOf(ScheduledMailActions::class, $raw);
+        self::assertInstanceOf(MailActions::class, $move);
+        self::assertInstanceOf(MailActions::class, $raw);
         self::assertSame([['type'=>'moveTo','args'=>['customers',true]]], $move->items());
         self::assertSame([['type'=>'moveToRaw','args'=>['Legacy/Exact',false]]], $raw->items());
     }
@@ -39,8 +39,8 @@ final class MailActionsTest extends TestCase
         $pass = MailActions::pass();
         $complete = MailActions::complete();
 
-        self::assertInstanceOf(ScheduledMailActions::class, $pass);
-        self::assertInstanceOf(ScheduledMailActions::class, $complete);
+        self::assertInstanceOf(MailActions::class, $pass);
+        self::assertInstanceOf(MailActions::class, $complete);
         self::assertTrue($pass->isPass());
         self::assertFalse($pass->isComplete());
         self::assertTrue($complete->isComplete());
@@ -53,5 +53,11 @@ final class MailActionsTest extends TestCase
     {
         $this->expectException(\LogicException::class);
         MailActions::pass()->addFlag('should-not-run');
+    }
+
+    public function testProcessedMarkerIsReserved(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        MailActions::schedule()->addFlag(MailAutomation::DEFAULT_AUTOMATION_FLAGS['processed']);
     }
 }
