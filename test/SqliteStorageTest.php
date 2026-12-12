@@ -15,6 +15,40 @@ use PHPUnit\Framework\TestCase;
 
 final class SqliteStorageTest extends TestCase
 {
+    public function testPreflightPreservesStoredDataAndAnOuterTransaction(): void
+    {
+        $pdo = new PDO('sqlite::memory:');
+        $storage = new SqliteStorage($pdo);
+        $storage->bindAccount('preflight-test');
+        $before = $pdo->query('SELECT * FROM automation_state ORDER BY k')->fetchAll(PDO::FETCH_ASSOC);
+
+        $pdo->beginTransaction();
+        $storage->metadataSet('test', 'outer', 'kept', 'value');
+        $storage->check();
+
+        self::assertTrue($pdo->inTransaction());
+        self::assertSame('value', $storage->metadataGet('test', 'outer', 'kept'));
+        self::assertSame($before, $pdo->query('SELECT * FROM automation_state ORDER BY k')->fetchAll(PDO::FETCH_ASSOC));
+        $pdo->rollBack();
+        self::assertNull($storage->metadataGet('test', 'outer', 'kept'));
+    }
+
+    public function testPreflightRejectsReadOnlyStorageWithoutLeavingProbeState(): void
+    {
+        $pdo = new PDO('sqlite::memory:');
+        $storage = new SqliteStorage($pdo);
+        $pdo->exec('PRAGMA query_only = ON');
+        try {
+            $storage->check();
+            self::fail('Read-only storage must fail before mail processing.');
+        } catch (\RuntimeException $error) {
+            self::assertStringContainsString('SQLite preflight failed for :memory:', $error->getMessage());
+            self::assertInstanceOf(\PDOException::class, $error->getPrevious());
+        }
+        self::assertSame(0, (int)$pdo->query('SELECT COUNT(*) FROM automation_state')->fetchColumn());
+        self::assertFalse($pdo->inTransaction());
+    }
+
     public function testContactObjectStorageStagesChangesAndIsolatesUids(): void
     {
         $root = sys_get_temp_dir() . '/lack-object-test-' . bin2hex(random_bytes(8));

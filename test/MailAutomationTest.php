@@ -23,6 +23,63 @@ use PHPUnit\Framework\TestCase;
 
 final class MailAutomationTest extends TestCase
 {
+    public function testCheckDoesNotProcessMailOrAdvanceCursors(): void
+    {
+        [$automation, $transport] = $this->fixture();
+        $transport->addMessage('INBOX', 1, $this->headers('person@example.org', 'me@example.org', 'check@example.org'));
+        $before = $transport->messages;
+        $calls = 0;
+        $automation->register(
+            Folder::Inbox,
+            static fn (Email $mail, MailContext $context): bool => true,
+            static function (Email $mail, MailContext $context) use (&$calls): MailAction {
+                $calls++;
+                return MailActions::complete();
+            },
+            automationId: 'preflight',
+        );
+
+        $automation->check();
+
+        self::assertSame(0, $calls);
+        self::assertSame($before, $transport->messages);
+        self::assertNull($automation->storage()->cursor('INBOX'));
+        self::assertNull($automation->storage()->cursor('Sent'));
+    }
+
+    public function testRunRejectsUnavailableStorageBeforeHandlingMail(): void
+    {
+        $transport = new TestSyncTransport();
+        $transport->addMessage('INBOX', 1, $this->headers('person@example.org', 'me@example.org', 'blocked@example.org'));
+        $pdo = new PDO('sqlite::memory:');
+        $automation = new MailAutomation(
+            new MailClient($transport, 'check-failure', from: 'me@example.org'),
+            $pdo,
+        );
+        $calls = 0;
+        $automation->register(
+            Folder::Inbox,
+            static fn (Email $mail, MailContext $context): bool => true,
+            static function (Email $mail, MailContext $context) use (&$calls): MailAction {
+                $calls++;
+                return MailActions::complete();
+            },
+            automationId: 'preflight',
+        );
+        $pdo->exec('PRAGMA query_only = ON');
+
+        try {
+            $automation->run();
+            self::fail('The run must reject inaccessible storage before processing.');
+        } catch (\RuntimeException $error) {
+            self::assertStringContainsString('SQLite preflight failed', $error->getMessage());
+        }
+
+        self::assertSame(0, $calls);
+        self::assertSame([], $transport->messages['INBOX'][1]);
+        self::assertNull($automation->storage()->cursor('INBOX'));
+    }
+
     public function testNormalIncomingFlowRunsRuleAndMarksMessageProcessed(): void
     {
         [$automation, $transport] = $this->fixture();

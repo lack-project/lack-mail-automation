@@ -19,23 +19,41 @@ final class SupportAction extends MailAgentAction
 }
 ```
 
-The agent's private workspace and resumable state are keyed by contact UID
-and action, not by email address or mail thread. The engine materializes a
-temporary workspace from the contact ObjectStore for the Harness filesystem;
-only changed objects are staged. No application workspace path is configured
-per action. `$turn->contact->getStorage()` accesses contact documents;
-`$turn->workspace` is temporary and must not be used as a persistent path.
+Each incoming message starts a fresh Harness context with the current
+contact DTO, current mail and observed Inbox/Sent history. No provider
+conversation is resumed, and no agent workspace is mirrored. Profile and
+workflow status belong in CardDAV; documents belong in
+`$turn->contact->getStorage()`.
 
-`prepareContact(MailAgentTurn $turn)` may update the DTO before the task.
-`contactSource()` selects DTO fields for the AI; override to exclude private
-review fields. Mail, documents and contact sources are untrusted data.
-Skills run without executable permission. Register trusted CallbackTools in
-`tools(MailAgentTurn $turn)`. Use `publishArtifact()` for application-generated
-attachment bytes; a changed source invalidates the artifact.
+`prepareContact(MailAgentTurn $turn)` updates the DTO before the task.
+`contactSource()` selects the DTO fields shown to the model; override it
+to exclude private review fields. Mail, documents and contact sources are
+untrusted data. Skills have no executable permission. Register trusted
+CallbackTools in `tools(MailAgentTurn $turn)`.
+
+## Generated attachments
+
+Application tools render documents and call `publishArtifact()`.
+The engine stages their bytes directly in contact storage under
+`agent/<caseId>/artifacts/<sha256>`; SQLite holds only artifact metadata
+and processing/draft markers. Applications own any temporary rendering files.
+
+| API | Effect |
+|---|---|
+| `publishArtifact($name, $bytes, $mediaType, $sourceVersion)` | Stage immutable bytes and an optional application-defined source version |
+| `artifact($name, $sourceVersion)` | Read exact bytes; reject another source version |
+| `forgetArtifact($name)` | Remove the artifact from this turn's attachment choices; retain stored bytes |
+
+Use a deterministic hash of the source data as the version. In
+`prepareContact()`, check saved artifacts against the updated DTO and call
+`forgetArtifact()` when an artifact is stale. Do this before the model can
+stage a draft. The library does not infer a source version from arbitrary DTOs.
+
+## Outcomes
 
 | Tool | Effect |
 |---|---|
-| get_mail_history / get_mail_body / get_attachment | Read observed thread data |
+| get_mail_history / get_mail_body / get_attachment | Read observed mail data |
 | draft_reply | Stage a threaded reply |
 | draft_mail | Stage a new mail to the known sender |
 | complete_job | Request application-validated completion |
@@ -47,7 +65,7 @@ attachment bytes; a changed source invalidates the artifact.
 latest actual Sent message with exact artifact bytes. The agent never sends
 directly. A draft reservation prevents blind retry after an ambiguous failure.
 
-Technical provider state remains in SQLite. Profile and workflow status
-belong in CardDAV. On successful processing contact and workspace changes
-commit before mailbox delivery; on manual review, exception before commit
-or dry-run they are discarded. Dry-run saves recipient-free preview drafts.
+On successful processing, contact and staged document changes commit before
+mailbox delivery. Manual review, an exception before commit or dry-run
+discards them. Dry-run saves recipient-free preview drafts. No provider
+response IDs or parallel Markdown profile are needed.

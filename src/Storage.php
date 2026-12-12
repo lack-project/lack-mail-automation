@@ -52,6 +52,48 @@ final class SqliteStorage implements AutomationStorage
         $this->cardDav?->bind($this);
     }
 
+    /**
+     * Verify SQLite reads and writes without retaining the probe row.
+     *
+     * A savepoint preserves an enclosing transaction. Failures propagate with
+     * the database path before mail processing begins.
+     *
+     * @throws \RuntimeException When the database cannot read, write or roll back.
+     * @example $storage->check();
+     * @see MailAutomation::check()
+     */
+    public function check(): void
+    {
+        $database = ':memory:';
+        foreach ($this->pdo->query('PRAGMA database_list')->fetchAll(PDO::FETCH_ASSOC) as $entry) {
+            if ($entry['name'] === 'main' && $entry['file'] !== '') {
+                $database = $entry['file'];
+            }
+        }
+
+        // Der Savepoint verwirft ausschließlich die eigene Schreibprobe.
+        try {
+            $this->pdo->exec('SAVEPOINT mail_automation_check');
+            try {
+                $key = 'preflight:' . bin2hex(random_bytes(16));
+                $statement = $this->pdo->prepare('INSERT INTO automation_state (k, v) VALUES (?, ?)');
+                $statement->execute([$key, $key]);
+                if ($this->state($key) !== $key) {
+                    throw new \RuntimeException('Read result differs from the written probe.');
+                }
+            } finally {
+                $this->pdo->exec('ROLLBACK TO SAVEPOINT mail_automation_check');
+                $this->pdo->exec('RELEASE SAVEPOINT mail_automation_check');
+            }
+        } catch (\Throwable $error) {
+            throw new \RuntimeException(
+                'SQLite preflight failed for ' . $database . ': ' . $error->getMessage(),
+                0,
+                $error,
+            );
+        }
+    }
+
     /** @internal Roll back all technical writes after a preview run. */
     public function beginPreview(): void
     {

@@ -32,6 +32,7 @@ final class MailActionMatcher
         private array $aiOptions = [],
         private bool $flagUnhandled = false,
         private int $maxContextBytes = 250_000,
+        private ?MailAnalyzer $analyzer = null,
     ) {
         AiOptions::fromArray($aiOptions);
         if ($maxContextBytes < 1) {
@@ -120,6 +121,28 @@ final class MailActionMatcher
         $agent = $object instanceof MailAgentAction;
         if ($agent !== ($config->skillsDirectory !== null)) {
             throw new InvalidArgumentException('Agent actions require a skills directory and MailAgentAction: ' . $id);
+        }
+        if ($agent) {
+            $directory = $config->skillsDirectory;
+            if (!is_dir($directory) || !is_readable($directory)) {
+                throw new InvalidArgumentException('Cannot read skills directory for action ' . $id . ': ' . $directory);
+            }
+            $found = false;
+            foreach (new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator(
+                $directory,
+                \FilesystemIterator::SKIP_DOTS,
+            )) as $file) {
+                if ($file->getFilename() !== 'SKILL.md') {
+                    continue;
+                }
+                if (!$file->isFile() || !$file->isReadable() || $file->isLink()) {
+                    throw new InvalidArgumentException('Cannot read action skill: ' . $file->getPathname());
+                }
+                $found = true;
+            }
+            if (!$found) {
+                throw new InvalidArgumentException('No SKILL.md found for action ' . $id . ': ' . $directory);
+            }
         }
         $this->actions[$id] = [
             'agent' => $agent,
@@ -264,6 +287,7 @@ final class MailActionMatcher
                 'Configure MailAutomation with mailAnalyzer before registering mail actions.',
             );
         $excluded = [];
+        $knownEmails = $this->analyzer !== null ? $context->contact?->getData()->emailAddresses : null;
         $context->routingEvaluated = true;
         while (true) {
             $id = $this->select($content, $context, $excluded);
@@ -283,7 +307,20 @@ final class MailActionMatcher
             if (!$result->isPass()) {
                 return $result;
             }
-            // A passing action may have created or updated the contact.
+            // Ein angelegter Kontakt bekommt vor der nächsten Action seinen Verlauf.
+            $nextEmails = $this->analyzer !== null ? $context->contact?->getData()->emailAddresses : null;
+            if ($nextEmails !== $knownEmails) {
+                $content = $this->analyzer->withDefaultLogger($context->logger)->analyze(
+                    $mail,
+                    $context->mailbox->client,
+                    $context->mailbox->storage,
+                    $context->direction,
+                    persist: !$context->dryRun,
+                    knownContactEmails: $nextEmails,
+                );
+                $context->mailContent = $content;
+                $knownEmails = $nextEmails;
+            }
             $excluded[] = $id;
         }
     }

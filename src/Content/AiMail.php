@@ -521,9 +521,9 @@ readonly class AiMail extends AiContent
 
     /**
      * Build an independent agent context using the mailbox AI configuration.
-     * Keep mail data out of prepared prompts so exported state can be resumed.
+     * Pass current contact and observed mail sources explicitly to each task.
      * @example $context = $mail->newAgentContext([$developerPrompt]);
-     * @see AiContext::importState()
+     * @see self::agentSources()
      */
     public function newAgentContext(array $prepared): AiContext
     {

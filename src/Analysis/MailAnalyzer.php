@@ -62,8 +62,8 @@ final class MailAnalyzer
     private string $policy;
     private AiDocumentFactory $documents;
 
-    /** @var array<string,array<string,array>> */
-    private array $previewHistory = [];
+    /** @var \ArrayObject<string,array<string,array>> Shared by per-message logger clones. */
+    private \ArrayObject $previewHistory;
 
     /**
      * Build one AiMail object plus its complete observed conversation.
@@ -97,6 +97,7 @@ final class MailAnalyzer
         }
 
         $this->documents = new AiDocumentFactory();
+        $this->previewHistory = new \ArrayObject();
         $this->policy = hash('sha256', json_encode([
             $version,
             $aiOptions['model'] ?? null,
@@ -106,7 +107,7 @@ final class MailAnalyzer
 
     /**
      * Bind default Harness diagnostics to the current message. Explicit
-     * debug_log configuration always wins; the shared analyzer is unchanged.
+     * debug_log configuration always wins. Logger clones share preview history.
      * @example $analyzer->withDefaultLogger($logger)->analyze($mail, $client, $storage, 'incoming');
      * @see HarnessLogAdapter
      */
@@ -120,12 +121,42 @@ final class MailAnalyzer
         return $analyzer;
     }
 
+    /**
+     * Start a new preview without retaining messages from an earlier dry-run.
+     *
+     * Clears only in-memory history shared by this analyzer's logger clones.
+     * Stored mail metadata and analysis caches are unchanged.
+     *
+     * @example $analyzer->resetPreviewHistory();
+     * @see self::analyze()
+     */
+    public function resetPreviewHistory(): void
+    {
+        $this->previewHistory->exchangeArray([]);
+    }
+
+    /**
+     * Analyze an observed message and attach its available mail context.
+     *
+     * Passing verified contact addresses selects direct correspondence across
+     * threads. Null preserves reference-based thread lookup. The history contains
+     * observed Inbox/Sent messages only; generated drafts are never evidence.
+     *
+     * @param list<string>|null $knownContactEmails Current verified contact aliases.
+     * @param bool $persist Persist analysis/history caches; false keeps preview data in memory.
+     * @throws InvalidArgumentException For an invalid direction or contact address.
+     * @throws RuntimeException For unreadable, conflicting or oversized source data.
+     * @example $mail = $analyzer->analyze($email, $client, $storage, 'incoming',
+     *     knownContactEmails: $contact->getData()->emailAddresses);
+     * @see AiMail::getHistory()
+     */
     public function analyze(
         Email $mail,
         MailClient $client,
         AutomationStorage $storage,
         string $direction,
         bool $persist = true,
+        ?array $knownContactEmails = null,
     ): AiMail {
         if (!in_array($direction, ['incoming', 'outgoing'], true)) {
             throw new InvalidArgumentException(
@@ -246,7 +277,7 @@ final class MailAnalyzer
         ];
 
         $outboundIdentity = $direction === 'outgoing'
-            ? $this->matchOutboundDraft($mail, $storage, $account, $text)
+            ? $this->matchOutboundDraft($mail, $storage, $account, $text, $persist)
             : null;
 
         $fingerprint = hash(
@@ -370,7 +401,9 @@ final class MailAnalyzer
                 $storage->metadataSet('ai-thread', $scope, $id, true);
             }
         } else {
-            $this->previewHistory[$account][$id] = $record;
+            $preview = $this->previewHistory[$account] ?? [];
+            $preview[$id] = $record;
+            $this->previewHistory[$account] = $preview;
         }
 
         [$history, $missing] = ConversationHistory::build(
@@ -380,10 +413,12 @@ final class MailAnalyzer
             $this->policy,
             $client->fromAddress()?->getAddress(),
             $persist ? [] : ($this->previewHistory[$account] ?? []),
+            $knownContactEmails,
         );
 
         $references = $mail->references();
-        $root = $history[0]->messageId
+        // Der technische Thread-Scope bleibt von der Kontakt-Timeline getrennt.
+        $root = ($knownContactEmails === null ? ($history[0]->messageId ?? null) : null)
             ?? ($references[0] ?? null)
             ?? $mail->inReplyTo()
             ?? $mail->messageId()
@@ -398,11 +433,12 @@ final class MailAnalyzer
         $historicalAttachments = $this->loadHistoricalAttachments(
             $history,
             $client,
+            $remaining,
         );
 
         $loader = function (
             MailSummary $entry,
-        ) use ($client, $storage, $persist): AiMail {
+        ) use ($client, $storage, $persist, $knownContactEmails): AiMail {
             if ($entry->serverId === null) {
                 throw new RuntimeException(
                     'No backing mail reference for historical message: '
@@ -423,6 +459,7 @@ final class MailAnalyzer
                 $storage,
                 $entry->direction,
                 $persist,
+                $knownContactEmails,
             );
         };
 
@@ -460,6 +497,7 @@ final class MailAnalyzer
         AutomationStorage $storage,
         string $account,
         string $text,
+        bool $persist,
     ): ?array {
         $recipients = array_map(
             static fn ($address): string => strtolower($address->getAddress()),
@@ -496,7 +534,9 @@ final class MailAnalyzer
         $key = array_key_first($matches);
         $record = $matches[$key];
         $record['claimedMessageId'] = $mail->messageId() ?? $mail->id();
-        $storage->metadataSet('ai-outbound-draft', $account, (string) $key, $record);
+        if ($persist) {
+            $storage->metadataSet('ai-outbound-draft', $account, (string) $key, $record);
+        }
 
         return $record;
     }
@@ -572,30 +612,45 @@ final class MailAnalyzer
 
     /**
      * @param list<MailSummary> $history
+     * @param int $remainingBytes Shared budget after loading current attachments.
      * @return list<AiDocument>
      */
     private function loadHistoricalAttachments(
         array $history,
         MailClient $client,
+        int $remainingBytes,
     ): array {
         $documents = [];
 
         foreach ($history as $entry) {
-            if ($entry->serverId === null || $entry->attachments === []) {
+            if ($entry->attachments === []) {
                 continue;
+            }
+            if ($entry->serverId === null) {
+                throw new RuntimeException('No backing mail for historical attachments: ' . $entry->id);
             }
 
             $mail = $client->peek($entry->serverId);
+            if ($mail->messageId() !== $entry->messageId
+                || count($mail->attachments()) !== count($entry->attachments)) {
+                throw new RuntimeException('Historical attachment source changed: ' . $entry->id);
+            }
             foreach ($mail->attachments() as $position => $attachment) {
                 $summary = $entry->attachments[$position] ?? null;
-                if (!is_array($summary)) {
-                    continue;
+                if (!is_array($summary)
+                    || $attachment->filename() !== ($summary['filename'] ?? null)
+                    || strtolower($attachment->mediaType()) !== ($summary['mediaType'] ?? null)) {
+                    throw new RuntimeException('Historical attachment metadata changed: ' . $entry->id);
                 }
 
+                if ($remainingBytes < 1) {
+                    throw new RuntimeException('Total conversation attachment byte limit exceeded at: '
+                        . $attachment->filename() . ' in ' . $entry->id);
+                }
                 $stream = $client->openAttachment(
                     $mail,
                     $attachment,
-                    $this->maxAttachmentBytes,
+                    min($remainingBytes, $this->maxAttachmentBytes),
                 );
                 try {
                     $bytes = stream_get_contents($stream);
@@ -603,9 +658,11 @@ final class MailAnalyzer
                     fclose($stream);
                 }
                 if ($bytes === false) {
-                    continue;
+                    throw new RuntimeException('Cannot read historical attachment: '
+                        . $attachment->filename() . ' in ' . $entry->id);
                 }
 
+                $remainingBytes -= strlen($bytes);
                 $documents[] = $this->createDocument(
                     $bytes,
                     $attachment->filename(),
@@ -633,122 +690,152 @@ final class ConversationHistory
         string $policy,
         ?string $ownAddress,
         array $preview = [],
+        ?array $knownContactEmails = null,
     ): array {
-        $external = static function (
-            MailSummary $mail,
-        ) use ($ownAddress): array {
-            $items = array_map(
-                'strtolower',
-                [...$mail->from, ...$mail->to, ...$mail->cc],
-            );
-
-            return array_values(
-                array_unique(
-                    array_diff($items, [strtolower($ownAddress ?? '')]),
-                ),
-            );
-        };
-        $participants = $external($current);
-        $links = static fn (MailSummary $mail): array =>
-            array_values(
-                array_unique(
-                    array_filter([
-                        $mail->messageId,
-                        $mail->inReplyTo,
-                        ...$mail->references,
-                    ]),
-                ),
-            );
-        $queue = $links($current);
-        $visitedLinks = [];
-        $visitedMessages = [$current->id => true];
-        $history = [];
-
-        for ($position = 0; $position < count($queue); $position++) {
-            $reference = $queue[$position];
-            if (isset($visitedLinks[$reference])) {
-                continue;
-            }
-
-            $visitedLinks[$reference] = true;
-            $scope = $policy . ':'
-                . hash('sha256', $account . "\0" . $reference);
-            $candidates = $storage->metadataAll('ai-thread', $scope);
-
-            foreach ($preview as $id => $record) {
-                if (
-                    in_array(
-                        $reference,
-                        $links(MailSummary::fromArray($record['summary'])),
-                        true,
-                    )
-                ) {
-                    $candidates[$id] = true;
-                }
-            }
-
-            foreach (array_keys($candidates) as $id) {
-                if (isset($visitedMessages[$id])) {
-                    continue;
-                }
-
-                $record = $preview[$id]
-                    ?? $storage->metadataGet('ai-history', $account, $id);
-                if (
-                    $record === null
-                    || ($record['policy'] ?? null) !== $policy
-                ) {
-                    continue;
-                }
-
-                $candidate = MailSummary::fromArray($record['summary']);
-                if (
-                    $participants !== []
-                    && array_intersect(
-                        $participants,
-                        $external($candidate),
-                    ) === []
-                ) {
-                    continue;
-                }
-
-                $visitedMessages[$id] = true;
-                $history[] = $candidate;
-                foreach ($links($candidate) as $link) {
-                    $queue[] = $link;
-                }
-            }
-        }
-
+        $history = $knownContactEmails === null
+            ? self::threadMessages($current, $storage, $account, $policy, $ownAddress, $preview)
+            : self::contactMessages($current, $storage, $account, $ownAddress, $preview, $knownContactEmails);
         usort(
             $history,
             static fn (MailSummary $a, MailSummary $b): int =>
-                ($a->date ?? $a->observedAt)
-                <=> ($b->date ?? $b->observedAt)
+                ($a->date ?? $a->observedAt) <=> ($b->date ?? $b->observedAt)
                 ?: strcmp($a->id, $b->id),
         );
 
+        // Nur tatsächlich geladene Nachrichten belegen eine Message-ID.
         $known = [];
         foreach ([$current, ...$history] as $message) {
-            foreach ($links($message) as $link) {
-                $known[$link] = true;
+            if ($message->messageId !== null) {
+                $known[$message->messageId] = true;
             }
         }
-
         $missing = [];
         foreach ([$current, ...$history] as $message) {
-            foreach (
-                array_filter([
-                    $message->inReplyTo,
-                    ...$message->references,
-                ]) as $reference
-            ) {
+            foreach (array_filter([$message->inReplyTo, ...$message->references]) as $reference) {
                 if (!isset($known[$reference])) {
                     $missing[$reference] = true;
                 }
             }
         }
-
         return [$history, array_keys($missing)];
+    }
+
+    /** @return list<MailSummary> */
+    private static function contactMessages(
+        MailSummary $current,
+        AutomationStorage $storage,
+        string $account,
+        ?string $ownAddress,
+        array $preview,
+        array $knownContactEmails,
+    ): array {
+        $own = strtolower(trim($ownAddress ?? ''));
+        if (!filter_var($own, FILTER_VALIDATE_EMAIL) || $knownContactEmails === []) {
+            throw new InvalidArgumentException(
+                'Contact history requires the configured mailbox address and verified contact addresses.',
+            );
+        }
+        $emails = [];
+        foreach ($knownContactEmails as $email) {
+            if (!is_string($email) || !filter_var(trim($email), FILTER_VALIDATE_EMAIL)) {
+                throw new InvalidArgumentException('Contact history contains an invalid contact address.');
+            }
+            $emails[] = strtolower(trim($email));
+        }
+        $emails = array_values(array_unique($emails));
+        if (in_array($own, $emails, true)) {
+            throw new InvalidArgumentException('Contact history aliases must not include the mailbox address.');
+        }
+
+        // Adresszuordnungen gelten beim Lesen; alte Nachrichten werden nicht umgeschrieben.
+        // Ein Modellwechsel darf bereits beobachtete Quellen nicht ausblenden.
+        $history = [];
+        foreach (array_replace($storage->metadataAll('ai-history', $account), $preview) as $record) {
+            $candidate = MailSummary::fromArray($record['summary']);
+            if ($candidate->id === $current->id) {
+                continue;
+            }
+            $from = array_map('strtolower', $candidate->from);
+            $recipients = array_map('strtolower', [...$candidate->to, ...$candidate->cc]);
+            $external = array_diff([...$from, ...$recipients], [$own]);
+            if (count($from) !== 1 || $external === [] || array_diff($external, $emails) !== []) {
+                continue;
+            }
+            $incoming = $candidate->direction === 'incoming'
+                && in_array($from[0], $emails, true)
+                && in_array($own, $recipients, true);
+            $outgoing = $candidate->direction === 'outgoing'
+                && $from === [$own]
+                && array_intersect($recipients, $emails) !== [];
+            if ($incoming || $outgoing) {
+                $history[$candidate->id] = $candidate;
+            }
+        }
+        return array_values($history);
+    }
+
+    /** @return list<MailSummary> */
+    private static function threadMessages(
+        MailSummary $current,
+        AutomationStorage $storage,
+        string $account,
+        string $policy,
+        ?string $ownAddress,
+        array $preview,
+    ): array {
+        $external = static function (MailSummary $mail) use ($ownAddress): array {
+            return array_values(array_unique(array_diff(
+                array_map('strtolower', [...$mail->from, ...$mail->to, ...$mail->cc]),
+                [strtolower($ownAddress ?? '')],
+            )));
+        };
+        $participants = $external($current);
+        $queue = self::links($current);
+        $visitedLinks = [];
+        $visitedMessages = [$current->id => true];
+        $history = [];
+
+        // Ohne aufgelösten Kontakt bleibt die bestehende RFC-Thread-Sicht erhalten.
+        for ($position = 0; $position < count($queue); $position++) {
+            $reference = $queue[$position];
+            if (isset($visitedLinks[$reference])) {
+                continue;
+            }
+            $visitedLinks[$reference] = true;
+            $scope = $policy . ':' . hash('sha256', $account . "\0" . $reference);
+            $candidates = $storage->metadataAll('ai-thread', $scope);
+            foreach ($preview as $id => $record) {
+                if (in_array($reference, self::links(MailSummary::fromArray($record['summary'])), true)) {
+                    $candidates[$id] = true;
+                }
+            }
+            foreach (array_keys($candidates) as $id) {
+                if (isset($visitedMessages[$id])) {
+                    continue;
+                }
+                $record = $preview[$id] ?? $storage->metadataGet('ai-history', $account, $id);
+                if ($record === null || ($record['policy'] ?? null) !== $policy) {
+                    continue;
+                }
+                $candidate = MailSummary::fromArray($record['summary']);
+                if ($participants !== [] && array_intersect($participants, $external($candidate)) === []) {
+                    continue;
+                }
+                $visitedMessages[$id] = true;
+                $history[] = $candidate;
+                array_push($queue, ...self::links($candidate));
+            }
+        }
+        return $history;
+    }
+
+    /** @return list<string> */
+    private static function links(MailSummary $mail): array
+    {
+        return array_values(array_unique(array_filter([
+            $mail->messageId,
+            $mail->inReplyTo,
+            ...$mail->references,
+        ])));
     }
 }

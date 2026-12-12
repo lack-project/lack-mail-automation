@@ -10,12 +10,26 @@ Return a `MailAutomation` instance from
 [automail/bootstrap.php](examples/01-bootstrap.php), register actions and run:
 
 ```bash
+vendor/bin/lack-mail-automation check
 vendor/bin/lack-mail-automation run --dry-run --single-run
 ```
 
 Preview executes actions and AI. Generated mail is saved in IMAP Drafts with
 `[DRY RUN]`, no To/Cc/Bcc, and the intended recipients in the body. No SMTP,
 source flags, cursor, contact or document changes persist.
+
+Every run checks required resources before AI processing; `check` performs only
+those checks. CardDAV must report an address book and authenticated DAV
+`read`, `write-content` and `bind` privileges (or their aggregates). Missing
+privilege information fails with a configuration error. The check issues only
+PROPFIND/REPORT, never a test contact. Individual contact ACLs and ETags are
+still enforced by the actual write.
+
+SQLite verifies a write/read inside a rolled-back savepoint. ObjectStore
+writes, reads and removes one random technical object outside `contacts/` and
+checks listing support. IMAP checks readable configured source folders and
+Drafts, without flags or cursor changes. The current mail-client API cannot
+verify IMAP APPEND/STORE permissions; actual operations remain authoritative.
 
 ## Actions and contacts
 
@@ -48,7 +62,12 @@ final class ReplyAction
 ```
 
 Inject `AiMail`, `MailContext`, `Contact`, a configured `ContactData` subclass
-or `Contacts` by parameter type. Only one terminal action handles a mail;
+or `Contacts` by parameter type. The engine resolves the contact first, then
+loads observed Inbox/Sent correspondence for its currently verified email
+addresses, including other threads. Unknown senders retain reference-based
+thread context. Messages involving unrelated external recipients are excluded.
+Missing referenced messages or unreadable historical attachments block routing;
+no facts are silently reconstructed. Only one terminal action handles a mail;
 `pass()` allows subsequent actions to use the staged contact.
 
 Standard vCard fields include name, email addresses, phone, birthday, address,
@@ -72,7 +91,8 @@ must support recursive `walk()`; the current Phore S3 driver does not.
 
 | Command | Effect |
 |---|---|
-| `run` | Sent, Inbox, then additional action folders |
+| `check` | Verify configured resources without AI or mail processing |
+| `run` | Check resources, then Sent, Inbox and additional action folders |
 | `run --dry-run` | Full preview; recipient-free drafts only |
 | `run --single-run` | Next unblocked message, including no match |
 | `run --mail-id '<id>'` | Retry one message without cursor advance |
@@ -81,7 +101,9 @@ must support recursive `walk()`; the current Phore S3 driver does not.
 Use the prefix `vendor/bin/lack-mail-automation` for every command.
 SQLite contains cursor, analysis cache and technical conversation state.
 Use a fresh database and contact store for this breaking change.
-IMAP remains authoritative for observed mail and Sent evidence.
+IMAP remains authoritative for observed mail and Sent evidence. Contact context
+uses messages already indexed by this automation; a fresh installation must
+complete its initial mailbox sync before all older correspondence is available.
 
 ## Details
 
@@ -89,12 +111,16 @@ IMAP remains authoritative for observed mail and Sent evidence.
 - [Initial contact](examples/actions/InitialContactAction.php)
 - [Contact reply](examples/actions/ReplyAction.php)
 - [Action and Harness options](docs/direct-mail-actions.md)
-- [Stateful Mail Agents](docs/mail-agents.md)
+- [Contact Mail Agents](docs/mail-agents.md)
 
 `ThreadContactPolicy::Review` (default) requires manual review for unknown
 senders linked by reply headers. `Auto` explicitly permits adding aliases;
 headers alone do not prove identity. `Disabled` matches only known addresses.
 Conflicting contacts are never silently merged.
+
+Each agent turn starts with current contact data and actual mail sources.
+No provider session is resumed and no local workspace is mirrored. Generated
+artifacts use explicit source versions and immutable contact-storage bytes.
 
 CardDAV, ObjectStore and IMAP/SMTP cannot share a transaction. The engine
 validates and commits staged contact data before delivery. Reconcile ambiguous

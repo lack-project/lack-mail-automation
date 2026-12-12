@@ -10,6 +10,8 @@
   "require": {
     "php": ">=8.5",
     "ext-json": "*",
+    "ext-curl": "*",
+    "ext-dom": "*",
     "ext-gd": "*",
     "mstilkerich/carddavclient": "^1.6",
     "sabre/vobject": "^4.5",

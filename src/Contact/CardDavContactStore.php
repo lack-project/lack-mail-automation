@@ -20,6 +20,7 @@ use Sabre\VObject\Component\VCard;
 final class CardDavContactStore
 {
     private ?AddressbookCollection $book = null;
+    private ?ObjectStore $backend = null;
     private ?AutomationStorage $history = null;
     private VCardMapper $mapper;
     /** @var array<string,array{contact:Contact,card:VCard,uri:?string,etag:?string,before:?array}> */
@@ -50,6 +51,174 @@ final class CardDavContactStore
             throw new \InvalidArgumentException('Contact DTO must extend ContactData.');
         }
         $this->mapper = new VCardMapper();
+    }
+
+    /**
+     * Verify the configured address book, DTO and private object storage.
+     *
+     * PROPFIND checks the authenticated user's read, update and create rights;
+     * REPORT verifies contact lookup. Unsupported privilege reporting fails
+     * closed. No contact is created or changed. A random technical object is
+     * written, read and removed outside contacts/; listing stops at one object.
+     *
+     * @throws \RuntimeException For unavailable or insufficient access.
+     * @throws \InvalidArgumentException For an unsupported application DTO.
+     * @example $contacts->check();
+     * @see \Lack\MailAutomation\MailAutomation::check()
+     */
+    public function check(): void
+    {
+        if ($this->active) {
+            throw new \LogicException('Cannot check CardDAV during contact processing.');
+        }
+
+        // DTO-Fehler erkennen, bevor Verbindungen oder Schreibproben beginnen.
+        $data = new ($this->dataClass)('urn:uuid:00000000-0000-4000-8000-000000000000');
+        $data->emailAddresses = ['probe@example.invalid'];
+        $this->mapper->validate($data);
+        $url = rtrim($this->url, '/') . '/';
+
+        // Der Client verwirft unbekannte DAV-Properties; ACLs daher direkt lesen.
+        $curl = curl_init($url);
+        if ($curl === false) {
+            throw new \RuntimeException('CardDAV preflight could not initialize cURL: ' . $url);
+        }
+        $xml = '';
+        $tooLarge = false;
+        $configured = curl_setopt_array($curl, [
+            CURLOPT_CUSTOMREQUEST => 'PROPFIND',
+            CURLOPT_POSTFIELDS => '<?xml version="1.0" encoding="UTF-8"?>'
+                . '<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/>'
+                . '<d:current-user-privilege-set/></d:prop></d:propfind>',
+            CURLOPT_HTTPHEADER => ['Depth: 0', 'Content-Type: application/xml; charset=UTF-8'],
+            CURLOPT_USERNAME => $this->username,
+            CURLOPT_PASSWORD => $this->password,
+            CURLOPT_HTTPAUTH => CURLAUTH_ANY,
+            CURLOPT_FOLLOWLOCATION => false,
+            CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
+            CURLOPT_CONNECTTIMEOUT => 10,
+            CURLOPT_TIMEOUT => 30,
+            CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_SSL_VERIFYHOST => 2,
+            CURLOPT_HEADERFUNCTION => static function ($handle, string $header) use (&$xml): int {
+                if (str_starts_with($header, 'HTTP/')) {
+                    $xml = '';
+                }
+                return strlen($header);
+            },
+            CURLOPT_WRITEFUNCTION => static function ($handle, string $chunk) use (&$xml, &$tooLarge): int {
+                if (strlen($xml) + strlen($chunk) > 1_048_576) {
+                    $tooLarge = true;
+                    return 0;
+                }
+                $xml .= $chunk;
+                return strlen($chunk);
+            },
+        ]);
+        if (!$configured) {
+            throw new \RuntimeException('CardDAV preflight could not configure cURL: ' . $url);
+        }
+        if (curl_exec($curl) === false) {
+            $reason = $tooLarge ? 'property response exceeds 1 MiB'
+                : curl_strerror(curl_errno($curl));
+            throw new \RuntimeException('CardDAV PROPFIND failed for ' . $url . ': ' . $reason);
+        }
+        $status = curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
+        if ($status !== 207) {
+            throw new \RuntimeException(
+                'CardDAV PROPFIND failed for ' . $url . ': HTTP ' . $status
+                . ' (expected 207; configure the final collection URL without redirects).',
+            );
+        }
+
+        // Nur erfolgreiche Properties genau dieser Collection auswerten.
+        $document = new \DOMDocument();
+        $previousErrors = libxml_use_internal_errors(true);
+        try {
+            if (stripos($xml, '<!DOCTYPE') !== false
+                || !$document->loadXML($xml, LIBXML_NONET)
+                || $document->doctype !== null) {
+                throw new \RuntimeException('CardDAV PROPFIND returned invalid XML for ' . $url);
+            }
+        } finally {
+            libxml_clear_errors();
+            libxml_use_internal_errors($previousErrors);
+        }
+        $xpath = new \DOMXPath($document);
+        $xpath->registerNamespace('d', 'DAV:');
+        $xpath->registerNamespace('c', 'urn:ietf:params:xml:ns:carddav');
+        $expected = parse_url($url);
+        $addressbook = false;
+        $privileges = [];
+        foreach ($xpath->query('/d:multistatus/d:response') as $response) {
+            $href = parse_url(trim($xpath->evaluate('string(d:href)', $response)));
+            if ($href === false || !str_starts_with($href['path'] ?? '', '/')
+                || (isset($href['scheme']) && !isset($href['host']))
+                || isset($href['user']) || isset($href['pass']) || isset($href['query']) || isset($href['fragment'])
+                || strtolower($href['scheme'] ?? 'https') !== 'https'
+                || strtolower($href['host'] ?? $expected['host']) !== strtolower($expected['host'])
+                || (isset($href['host']) ? ($href['port'] ?? 443) : ($expected['port'] ?? 443))
+                    !== ($expected['port'] ?? 443)
+                || rtrim($href['path'], '/') !== rtrim($expected['path'] ?? '/', '/')) {
+                continue;
+            }
+            foreach ($xpath->query('d:propstat', $response) as $propstat) {
+                $propStatus = trim($xpath->evaluate('string(d:status)', $propstat));
+                if (!preg_match('~^HTTP/\d+(?:\.\d+)? +200(?: |$)~', $propStatus)) {
+                    continue;
+                }
+                $addressbook = $addressbook
+                    || $xpath->evaluate('boolean(d:prop/d:resourcetype/c:addressbook)', $propstat);
+                foreach ($xpath->query('d:prop/d:current-user-privilege-set/d:privilege/*', $propstat) as $privilege) {
+                    if ($privilege->namespaceURI === 'DAV:') {
+                        $privileges[$privilege->localName] = true;
+                    }
+                }
+            }
+        }
+        if (!$addressbook) {
+            throw new \RuntimeException('CardDAV preflight requires an address book collection: ' . $url);
+        }
+        if (!isset($privileges['all'])
+            && (!isset($privileges['read'])
+                || (!isset($privileges['write'])
+                    && (!isset($privileges['write-content']) || !isset($privileges['bind']))))) {
+            throw new \RuntimeException(
+                'CardDAV preflight cannot verify read, write-content and bind privileges for '
+                . $url . '; access is denied or DAV:current-user-privilege-set is unavailable.',
+            );
+        }
+        $this->book(requireActiveUnit: false)->query([], ['UID', 'FN'], limit: 1);
+
+        // Schreib-/Lesetest bleibt außerhalb sämtlicher Kontaktverzeichnisse.
+        $backend = $this->backend();
+        $key = 'mail-automation-check/' . bin2hex(random_bytes(16));
+        $object = $backend->object($key);
+        if ($object->exists()) {
+            throw new \RuntimeException('ObjectStore preflight probe already exists: ' . $key);
+        }
+        try {
+            $bytes = random_bytes(32);
+            $object->put($bytes);
+            if ($object->get() !== $bytes) {
+                throw new \RuntimeException('ObjectStore preflight read differs from write: ' . $key);
+            }
+            $listed = false;
+            $backend->walk(static function (\Phore\ObjectStore\Type\ObjectStoreObject $entry) use (&$listed): bool {
+                $listed = true;
+                return false;
+            });
+            if (!$listed) {
+                throw new \RuntimeException('ObjectStore preflight returned an empty listing after write: ' . $key);
+            }
+        } finally {
+            if ($object->exists()) {
+                $object->remove();
+            }
+        }
+        if ($object->exists()) {
+            throw new \RuntimeException('ObjectStore preflight could not remove its probe: ' . $key);
+        }
     }
 
     /** @internal Technical history remains available to Contact::mailHistory(). */
@@ -214,9 +383,9 @@ final class CardDavContactStore
         return $changes;
     }
 
-    private function book(): AddressbookCollection
+    private function book(bool $requireActiveUnit = true): AddressbookCollection
     {
-        if (!$this->active) {
+        if ($requireActiveUnit && !$this->active) {
             throw new \LogicException('Contact access requires an active unit of work.');
         }
         if ($this->book === null) {
@@ -248,6 +417,11 @@ final class CardDavContactStore
         return $contact;
     }
 
+    private function backend(): ObjectStore
+    {
+        return $this->backend ??= ($this->storage instanceof \Closure ? ($this->storage)() : $this->storage);
+    }
+
     private function makeContact(ContactData $data): Contact
     {
         return new Contact(
@@ -258,7 +432,7 @@ final class CardDavContactStore
             array_map(static fn (string $email): ContactAlias => new ContactAlias($email, null, 'carddav'),
                 $data->emailAddresses),
             $data,
-            new ContactStorage($this->storage, $data->uid),
+            new ContactStorage(fn (): ObjectStore => $this->backend(), $data->uid),
         );
     }
 }

@@ -208,7 +208,10 @@ final class MailAutomation
         if (trim($automationId) === '') {
             throw new \InvalidArgumentException('Mail action automationId must not be empty.');
         }
-        $matcher = new Analysis\MailActionMatcher($rules, $aiOptions, $flagUnhandled, $maxContextBytes);
+        $matcher = new Analysis\MailActionMatcher(
+            $rules, $aiOptions, $flagUnhandled, $maxContextBytes,
+            analyzer: $this->contactStore !== null ? $this->mailAnalyzer : null,
+        );
         $folders = [];
         foreach ($matcher->folders() as $folder) {
             $resolved = $this->resolveFolder($folder);
@@ -445,9 +448,12 @@ final class MailAutomation
         bool $singleRun = false,
     ): RunReport {
         $this->acquireRunLock();
+        $previewStarted = false;
 
         try {
+            $this->checkResources();
             $this->beginPreview($dryRun);
+            $previewStarted = $dryRun;
             $report = new RunReport();
             $this->deferred = [];
             $this->logger->debug(
@@ -485,7 +491,7 @@ final class MailAutomation
             return $report;
         } finally {
             try {
-                $this->endPreview($dryRun);
+                $this->endPreview($previewStarted);
             } finally {
                 $this->releaseRunLock();
             }
@@ -513,9 +519,12 @@ final class MailAutomation
         }
 
         $this->acquireRunLock();
+        $previewStarted = false;
 
         try {
+            $this->checkResources();
             $this->beginPreview($dryRun);
+            $previewStarted = $dryRun;
             $report = new RunReport();
             $mail = $this->client->peek($mailId);
             $ownAddress = $this->client->fromAddress()?->getAddress();
@@ -532,14 +541,6 @@ final class MailAutomation
                     $this->indexSent($mail, $folder, $report);
                 }
 
-                $content = $this->mailAnalyzer?->withDefaultLogger($messageLog)->analyze(
-                    $mail,
-                    $this->client,
-                    $this->storage,
-                    $direction,
-                    persist: !$dryRun,
-                );
-
                 try {
                     $status = $this->processMessage(
                         $mail,
@@ -547,7 +548,6 @@ final class MailAutomation
                         $direction,
                         $dryRun,
                         $report,
-                        $content,
                         ignoreBlockingFlags: true,
                         messageLog: $messageLog,
                     );
@@ -570,11 +570,62 @@ final class MailAutomation
             return $report;
         } finally {
             try {
-                $this->endPreview($dryRun);
+                $this->endPreview($previewStarted);
             } finally {
                 $this->releaseRunLock();
             }
         }
+    }
+
+    /**
+     * Check required data sources before processing any mail or invoking AI.
+     *
+     * Uses the same process lock and checks as run(). CardDAV checks are read-only;
+     * SQLite rolls back its probe and ObjectStore removes a random technical object.
+     * IMAP folder access is checked without changing flags or consumer cursors.
+     * The current mail-client API cannot verify IMAP APPEND/STORE permissions.
+     *
+     * @throws \RuntimeException If a required resource or permission check fails.
+     * @example $automation->check();
+     * @see self::run()
+     */
+    public function check(): void
+    {
+        $this->acquireRunLock();
+        try {
+            $this->checkResources();
+        } finally {
+            $this->releaseRunLock();
+        }
+    }
+
+    private function checkResources(): void
+    {
+        $log = $this->logger->scope('check');
+        if ($this->storage instanceof SqliteStorage) {
+            $this->storage->check();
+            $log->info('Check      SQLite read/write OK');
+        }
+        if ($this->contactStore !== null) {
+            $this->contactStore->check();
+            $log->info('Check      CardDAV access and document storage OK');
+        }
+
+        // Nur konfigurierte Quellen prüfen; der normale Sync behält seine Cursor.
+        $folders = [$this->sentFolder, $this->inboxFolder, ...array_values($this->client->managedFolders())];
+        if ($this->contactStore !== null || $this->mailAnalyzer !== null) {
+            $folders[] = $this->client->folder(\Phore\MailClient\MailboxFolder::Drafts);
+        }
+        foreach ($this->rules as $rule) {
+            if ($rule->active) {
+                $folders[] = $this->resolveFolder($rule->folder);
+            }
+        }
+        foreach (array_unique($folders) as $folder) {
+            $this->client->syncFolder($folder, $this->storage->cursor($folder), 1);
+            $log->info('Check      IMAP folder {} readable', [$folder]);
+        }
+        $log->debug('IMAP APPEND/STORE rights are checked only by actual operations; mail-client has no rights API.');
     }
 
     private function beginPreview(bool $dryRun): void
@@ -585,6 +636,7 @@ final class MailAutomation
         if (!$this->storage instanceof SqliteStorage) {
             throw new \LogicException('Dry-run requires a rollback-capable technical store.');
         }
+        $this->mailAnalyzer?->resetPreviewHistory();
         $this->storage->beginPreview();
     }
 
@@ -697,12 +749,13 @@ final class MailAutomation
                         $report->skipped++;
                         continue;
                     }
-                    // Auch Sent-Baseline und schon bearbeitete Mails liefern Verlaufskontext.
-                    $analyzer = $this->mailAnalyzer;
-                    if ($messageLog !== null) {
-                        $analyzer = $analyzer?->withDefaultLogger($messageLog);
+                    // Ohne Action trotzdem den beobachteten Bestand indexieren.
+                    // Aktive Nachrichten werden erst nach der Kontaktauflösung analysiert.
+                    if ($baselineSent || $this->blockingFlag($mail) !== null) {
+                        $this->mailAnalyzer?->withDefaultLogger($messageLog ?? $log)->analyze(
+                            $mail, $this->client, $this->storage, $direction, persist: !$dryRun,
+                        );
                     }
-                    $mailContent = $analyzer?->analyze($mail, $this->client, $this->storage, $direction, persist: !$dryRun);
                     if ($baselineSent) {
                         if ($this->blockingFlag($mail) !== null) {
                             $report->skipped++;
@@ -725,7 +778,7 @@ final class MailAutomation
                         $stopAfterPage = true;
                     }
                     $status = $this->processMessage(
-                        $mail, $folder, $direction, $dryRun, $report, $mailContent,
+                        $mail, $folder, $direction, $dryRun, $report,
                         messageLog: $messageLog,
                     );
                 } catch (\Throwable $error) {
@@ -821,7 +874,6 @@ final class MailAutomation
         string $direction,
         bool $dryRun,
         RunReport $report,
-        ?Content\AiMail $mailContent = null,
         bool $ignoreBlockingFlags = false,
         ?PhoreLogger $messageLog = null,
     ): string {
@@ -829,7 +881,7 @@ final class MailAutomation
         try {
             return $this->processMessageInUnit(
                 $mail, $folder, $direction, $dryRun, $report,
-                $mailContent, $ignoreBlockingFlags, $messageLog,
+                $ignoreBlockingFlags, $messageLog,
             );
         } finally {
             $this->contactStore?->end();
@@ -842,7 +894,6 @@ final class MailAutomation
         string $direction,
         bool $dryRun,
         RunReport $report,
-        ?Content\AiMail $mailContent,
         bool $ignoreBlockingFlags,
         ?PhoreLogger $messageLog,
     ): string
@@ -875,7 +926,16 @@ final class MailAutomation
         // A generic mail action (e.g. a forwarded lead) does not depend on
         // sender identity. Never inject an ambiguous contact into an action.
         $reviewRequired = $this->contactStore !== null && $direction === 'incoming' && $resolution->needsReview();
-        $context = new MailContext($mail,$folder,$direction,$reviewRequired ? null : $resolution->contact,
+        $contact = $reviewRequired ? null : $resolution->contact;
+        $mailContent = $this->mailAnalyzer?->withDefaultLogger($messageLog)->analyze(
+            $mail,
+            $this->client,
+            $this->storage,
+            $direction,
+            persist: !$dryRun,
+            knownContactEmails: $this->contactStore !== null ? $contact?->getData()->emailAddresses : null,
+        );
+        $context = new MailContext($mail,$folder,$direction,$contact,
             $resolution,$messageLog,$dryRun,$this->storage,$this->client,$mailContent);
         $rules = $this->rulesFor($folder);
         $final = $mail;
