@@ -393,7 +393,7 @@ final class MailAutomationTest extends TestCase
         self::assertTrue($report->successful());
         self::assertSame(1, $report->draftsCreated);
         self::assertCount(1, $transport->messages['Drafts']);
-        self::assertNotContains('\\Answered', $transport->messages['INBOX'][12]);
+        self::assertNotContains('\\Answered', $transport->messages['INBOX'][14]);
         $transport->select('Drafts');
         $draft = (new MailClient($transport, 'test-account', from: 'me@example.org'))->peek(
             (new \Phore\MailClient\Internal\Reference(
