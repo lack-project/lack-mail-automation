@@ -5,6 +5,7 @@ declare(strict_types=1);
 use Lack\MailAutomation\Attributes\OnMailAction;
 use Lack\MailAutomation\Content\AiMail;
 use Lack\MailAutomation\MailAction;
+use Lack\MailAutomation\MailActions;
 use Lack\MailAutomation\Contact;
 use Phore\AiHarness\PromptType\PromptFile;
 
@@ -18,6 +19,12 @@ final class ReplyAction
 {
     public function __invoke(AiMail $mail, Contact $contact): MailAction
     {
+        $replyTo = $mail->replyTo;
+        if (count($mail->from) !== 1
+            || ($replyTo !== [] && $replyTo !== [strtolower($mail->from[0])])) {
+            return MailActions::actionRequired();
+        }
+        // The AI retrieves contact fields and correspondence through scoped tools.
         $contact->getData()->status = 'reply-received';
         return $mail->ai_reply(
             new PromptFile(__DIR__ . '/../prompts/01-reply.md'),

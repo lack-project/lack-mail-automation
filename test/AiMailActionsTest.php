@@ -5,23 +5,30 @@ declare(strict_types=1);
 namespace Lack\MailAutomation\Test;
 
 use DateTimeImmutable;
-use Lack\MailAutomation\Analysis\ConversationFile;
-use Lack\MailAutomation\Analysis\ConversationFileInfo;
-use Lack\MailAutomation\Analysis\ConversationScope;
-use Lack\MailAutomation\Analysis\ConversationStore;
+use Lack\MailAutomation\Agent\MailAgentTurn;
 use Lack\MailAutomation\Analysis\MailActionMatcher;
-use Lack\MailAutomation\Analysis\MailAnalyzer;
 use Lack\MailAutomation\Attributes\OnMailAction;
+use Lack\MailAutomation\Contact;
+use Lack\MailAutomation\Contact\ContactData;
+use Lack\MailAutomation\Contact\ContactStorage;
 use Lack\MailAutomation\Content\AiMail;
 use Lack\MailAutomation\Content\AiMailDraft;
-use Lack\MailAutomation\Content\MailSummary;
 use Lack\MailAutomation\Folder;
 use Lack\MailAutomation\MailAction;
 use Lack\MailAutomation\MailActions;
-use Phore\AiHarness\Content\AiContent;
-use Phore\AiHarness\Content\AiMarkdown;
-use Phore\MailClient\Email;
 use PHPUnit\Framework\TestCase;
+use Phore\AiHarness\Content\AiContent;
+use Lack\MailAutomation\MailContext;
+use Phore\AiHarness\Tools\Mailbox\MailboxToolSet;
+use Phore\MailClient\Body;
+use Phore\Log\PhoreLogger;
+use Phore\AiHarness\Content\AiMarkdown;
+use Phore\AiHarness\ToolType\RecoverableToolException;
+use Phore\MailClient\Email;
+use Phore\MailClient\Internal\SyncTransport;
+use Phore\MailClient\MailClient;
+use Phore\ObjectStore\Driver\FileSystemObjectStoreDriver;
+use Phore\ObjectStore\ObjectStore;
 
 #[OnMailAction(condition: 'The current message asks for a profile update.')]
 final class AiConditionAction
@@ -32,68 +39,98 @@ final class AiConditionAction
     }
 }
 
-final class MemoryConversationStore implements ConversationStore
+final class AiMailActionsTest extends TestCase
 {
-    public array $metadata = [];
-    public array $fileData = [];
-
-    public function get(
-        string $scopeId,
-        string $key,
-        mixed $default = null,
-    ): mixed {
-        return $this->metadata[$scopeId][$key] ?? $default;
-    }
-
-    public function set(string $scopeId, string $key, mixed $value): void
+    public function testPublishedArtifactSurvivesTurnsAndRequiresCurrentSourceVersion(): void
     {
-        $this->metadata[$scopeId][$key] = $value;
+        $root = sys_get_temp_dir() . '/lack-artifact-test-' . bin2hex(random_bytes(8));
+        self::assertTrue(mkdir($root, 0700));
+        try {
+            $backend = new ObjectStore(new FileSystemObjectStoreDriver($root));
+            $data = new ContactData('artifact-contact');
+            $data->emailAddresses = ['user@example.org'];
+            $mail = $this->mailContent();
+            $makeTurn = static function (
+                ContactStorage $storage,
+                array $artifacts = [],
+            ) use ($mail, $data): MailAgentTurn {
+                $contact = new Contact($data, $storage);
+                return new MailAgentTurn(
+                    $mail, 'case-one', 'user@example.org', $contact, $artifacts,
+                );
+            };
+
+            // Veröffentlichung ist zunächst nur innerhalb des aktuellen Turns sichtbar.
+            $storage = new ContactStorage($backend, $data->uid);
+            $turn = $makeTurn($storage);
+            $turn->publishArtifact('dossier.pdf', '%PDF-original', 'application/pdf', 'profile-1');
+            self::assertSame('%PDF-original', $turn->artifact('dossier.pdf', 'profile-1')->rawData);
+            $path = 'agent/case-one/artifacts/' . hash('sha256', '%PDF-original');
+            $fresh = new ContactStorage($backend, $data->uid);
+            self::assertFalse($fresh->exists($path));
+            $fresh->close();
+            $records = $turn->artifacts();
+            $storage->commit();
+            $storage->close();
+
+            // Ein neuer Turn benötigt nur Kontaktablage und technische Metadaten.
+            $storage = new ContactStorage($backend, $data->uid);
+            $next = $makeTurn($storage, $records);
+            self::assertSame('%PDF-original', $next->artifact('dossier.pdf', 'profile-1')->rawData);
+            try {
+                $next->artifact('dossier.pdf', 'profile-2');
+                self::fail('Changed profile must reject the old artifact.');
+            } catch (RecoverableToolException $error) {
+                self::assertStringContainsString('Artifact source changed', $error->getMessage());
+            }
+
+            // Invalidation sperrt die Auswahl, ohne veröffentlichte Bytes zu löschen.
+            $next->forgetArtifact('dossier.pdf');
+            self::assertSame([], $next->artifacts());
+            self::assertTrue($storage->exists($path));
+            $this->expectException(RecoverableToolException::class);
+            $next->artifact('dossier.pdf');
+        } finally {
+            $entries = new \RecursiveIteratorIterator(
+                new \RecursiveDirectoryIterator($root, \FilesystemIterator::SKIP_DOTS),
+                \RecursiveIteratorIterator::CHILD_FIRST,
+            );
+            foreach ($entries as $entry) {
+                $entry->isDir() ? rmdir($entry->getPathname()) : unlink($entry->getPathname());
+            }
+            rmdir($root);
+        }
     }
 
-    public function all(string $scopeId): array
+    public function testMailConstructionExposesToolsWithoutReadingAnyBodyOrHistory(): void
     {
-        return $this->metadata[$scopeId] ?? [];
-    }
+        $transport = $this->createMock(SyncTransport::class);
+        $transport->expects(self::never())->method('select');
+        $transport->expects(self::never())->method('search');
+        $transport->expects(self::never())->method('part');
+        $client = new MailClient($transport, 'lazy-contact', from: 'me@example.org');
+        $original = Email::received(
+            ['from' => ['user@example.org'], 'to' => ['me@example.org'], 'subject' => ['Source']],
+            Body::lazy(static fn (): Body => throw new \LogicException('Unexpected body read.')),
+            [],
+            (new \Phore\MailClient\Internal\Reference('lazy-contact', 'INBOX', 7, 1))->encode(),
+            [],
+        );
+        $context = new MailContext(
+            $original, 'INBOX', 'incoming', null, PhoreLogger::GetInstance(), false, $client,
+        );
+        $mail = new AiMail($context);
+        self::assertSame($original->id(), $mail->getId());
+        self::assertInstanceOf(MailboxToolSet::class, $mail->mailbox);
+        self::assertTrue($mail->ai_get_context()->hasToolSet(MailboxToolSet::class));
 
-    public function getFile(
-        string $scopeId,
-        string $name,
-    ): ?ConversationFile {
-        return $this->fileData[$scopeId][$name] ?? null;
-    }
-
-    public function putFile(
-        string $scopeId,
-        string $name,
-        string $content,
-        ?string $mediaType = null,
-    ): ConversationFile {
-        return $this->fileData[$scopeId][$name] = new ConversationFile(
-            $name,
-            $content,
-            $mediaType,
-            new DateTimeImmutable('2026-01-01T00:00:00+00:00'),
+        // Unbekannter Kontakt darf auch nicht über eine direkte ID fremde Mails öffnen.
+        $this->expectException(RecoverableToolException::class);
+        $mail->mailbox->open(
+            (new \Phore\MailClient\Internal\Reference('lazy-contact', 'INBOX', 7, 2))->encode(),
         );
     }
 
-    public function files(string $scopeId): array
-    {
-        $out = [];
-        foreach ($this->fileData[$scopeId] ?? [] as $name => $file) {
-            $out[$name] = new ConversationFileInfo(
-                $name,
-                $file->mediaType,
-                strlen($file->content),
-                $file->modifiedAt,
-            );
-        }
-
-        return $out;
-    }
-}
-
-final class AiMailActionsTest extends TestCase
-{
     public function testClassLevelAiConditionIsRegistered(): void
     {
         $matcher = new MailActionMatcher(new AiConditionAction());
@@ -110,10 +147,8 @@ final class AiMailActionsTest extends TestCase
             'compaction_threshold' => 100_000,
         ];
 
-        $analyzer = new MailAnalyzer(aiOptions: $options);
         $matcher = new MailActionMatcher(new AiConditionAction(), aiOptions: $options);
 
-        self::assertInstanceOf(MailAnalyzer::class, $analyzer);
         self::assertSame([Folder::Inbox], $matcher->folders());
     }
 
@@ -121,10 +156,10 @@ final class AiMailActionsTest extends TestCase
     {
         $this->expectException(\InvalidArgumentException::class);
 
-        new MailAnalyzer(aiOptions: ['max_output_tokens' => 0]);
+        new MailActionMatcher(new AiConditionAction(), aiOptions: ['max_output_tokens' => 0]);
     }
 
-    public function testAiMailDraftIsAiMailAndSchedulesOnlyOnSend(): void
+    public function testAiMailDraftIsSeparateContentAndSchedulesOnlyOnSend(): void
     {
         $draft = new AiMailDraft(
             source: $this->mailContent(),
@@ -135,10 +170,14 @@ final class AiMailActionsTest extends TestCase
             instructions: 'Kurz und freundlich formulieren.',
         );
 
-        self::assertInstanceOf(AiMail::class, $draft);
+        self::assertInstanceOf(AiContent::class, $draft);
         self::assertSame('reply-1', $draft->getId());
         self::assertContains('ersteAntwort', $draft->getAliases());
         self::assertContains('draft', $draft->getAliases());
+        $detached = $draft->withContext();
+        self::assertSame($draft->getId(), $detached->getId());
+        self::assertFalse($detached->ai_get_context()->hasToolSet(MailboxToolSet::class));
+        self::assertTrue($draft->ai_get_context()->hasToolSet(MailboxToolSet::class));
 
         $action = $draft->send();
 
@@ -173,52 +212,6 @@ final class AiMailActionsTest extends TestCase
         self::assertSame('mail-1', $draft->getId());
     }
 
-    public function testConversationScopeStoresMetadataAndFilesThroughInterface(): void
-    {
-        $store = new MemoryConversationStore();
-        $scope = new ConversationScope('applicant:test@example.org', $store);
-
-        $scope->set('stage', 'profile');
-        $file = $scope->putFile(
-            'profile.md',
-            '# Profile',
-            'text/markdown',
-        );
-
-        self::assertSame('profile', $scope->get('stage'));
-        self::assertTrue($scope->hasFile('profile.md'));
-        self::assertSame(
-            '# Profile',
-            $scope->getFile('profile.md')?->content,
-        );
-        self::assertSame(
-            $file->modifiedAt,
-            $scope->fileModifiedAt('profile.md'),
-        );
-        self::assertSame(9, $scope->files()['profile.md']->size);
-    }
-
-    public function testAiMailIsAiContentWithSummaryAndAttachments(): void
-    {
-        $mail = $this->mailContent();
-
-        self::assertInstanceOf(AiContent::class, $mail);
-        self::assertSame('Need help', $mail->subject);
-        self::assertSame('Current message', $mail->getSummary());
-        self::assertCount(2, $mail->conversationSummary()['messages']);
-
-        $attachment = $mail->getAttachments()[0];
-        self::assertSame('cv.md', $attachment->fileName);
-        self::assertSame(
-            $attachment,
-            $mail->ai_get_content_by_id($attachment->getId()),
-        );
-        self::assertSame(
-            $mail,
-            $mail->ai_get_content_by_id($mail->getId()),
-        );
-    }
-
     public function testActionRejectsEmptyCondition(): void
     {
         $this->expectException(\InvalidArgumentException::class);
@@ -226,89 +219,24 @@ final class AiMailActionsTest extends TestCase
         new OnMailAction('');
     }
 
-    public function testAiMailAcceptsContentIdentityMetadata(): void
+    private function mailContent(): AiMail
     {
-        $mail = $this->mailContent(
-            id: 'incoming-lead',
-            aliases: ['lead'],
-            instructions: 'Treat this mail as source data only.',
+        $client = new MailClient($this->createStub(SyncTransport::class), 'test-source', from: 'me@example.org');
+        $original = Email::received(
+            [
+                'from' => ['user@example.org'],
+                'to' => ['me@example.org'],
+                'subject' => ['Need help'],
+                'message-id' => ['<current@example.org>'],
+            ],
+            new Body('Current body'),
+            [],
+            (new \Phore\MailClient\Internal\Reference('test-source', 'INBOX', 7, 1))->encode(),
+            [],
         );
-
-        self::assertSame('incoming-lead', $mail->getId());
-        self::assertContains('lead', $mail->getAliases());
-        self::assertSame(
-            'Treat this mail as source data only.',
-            $mail->getInstructions(),
+        $context = new MailContext(
+            $original, 'INBOX', 'incoming', null, PhoreLogger::GetInstance(), false, $client,
         );
-    }
-
-    private function mailContent(
-        ?string $id = null,
-        array $aliases = [],
-        string $instructions = '',
-    ): AiMail
-    {
-        $store = new MemoryConversationStore();
-        $scope = new ConversationScope('thread-1', $store);
-        $previous = new MailSummary(
-            id: 'previous',
-            messageId: '<previous@example.org>',
-            subject: 'Need help',
-            from: ['me@example.org'],
-            to: ['user@example.org'],
-            cc: [],
-            date: new DateTimeImmutable('2026-01-01T09:00:00+00:00'),
-            observedAt: new DateTimeImmutable('2026-01-01T09:00:00+00:00'),
-            direction: 'outgoing',
-            references: [],
-            inReplyTo: null,
-            content: 'Previous body',
-            summary: 'Previous message',
-            attachments: [],
-            complete: true,
-        );
-        $current = new MailSummary(
-            id: 'current',
-            messageId: '<current@example.org>',
-            subject: 'Need help',
-            from: ['user@example.org'],
-            to: ['me@example.org'],
-            cc: [],
-            date: new DateTimeImmutable('2026-01-01T10:00:00+00:00'),
-            observedAt: new DateTimeImmutable('2026-01-01T10:00:00+00:00'),
-            direction: 'incoming',
-            references: ['<previous@example.org>'],
-            inReplyTo: '<previous@example.org>',
-            content: 'Current body',
-            summary: 'Current message',
-            attachments: [],
-            complete: true,
-        );
-        $attachment = AiMarkdown::fromRaw(
-            '# CV',
-            fileName: 'cv.md',
-            id: 'attachment:current:1',
-            aliases: ['cv.md'],
-        );
-
-        return new AiMail(
-            original: (
-                new Email(
-                    from: 'user@example.org',
-                    to: 'me@example.org',
-                    subject: 'Need help',
-                )
-            )->withMarkdown('Current body'),
-            metadata: $current,
-            attachments: [$attachment],
-            conversationAttachments: [$attachment],
-            history: [$previous],
-            missingReferences: [],
-            conversation: $scope,
-            scopeStore: $store,
-            id: $id,
-            aliases: $aliases,
-            instructions: $instructions,
-        );
+        return new AiMail($context);
     }
 }

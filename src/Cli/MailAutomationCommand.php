@@ -18,10 +18,10 @@ final class MailAutomationCommand
      * Run the configured mail automation.
      *
      * The bootstrap must return one fully configured MailAutomation instance.
-     * Passing a mail ID reprocesses exactly that message without advancing a
-     * folder cursor.
+     * Passing a mail ID explicitly retries that message. Pending deliveries
+     * must be reconciled before they can be retried.
      *
-     * @param bool $dryRun Analyze/select without persistent state or mail actions.
+     * @param bool $dryRun Run handlers and save recipient-free preview drafts only.
      * @param string|null $mailId Optional phore/mail-client message reference.
      * @param string $bootstrap Bootstrap file returning MailAutomation.
      * @param bool $singleRun Process only the next unblocked message.
@@ -33,7 +33,7 @@ final class MailAutomationCommand
      * @see MailAutomation::runMail()
      */
     public function run(
-        #[CliParameter('dry-run', 'Analyze without persistent side effects')]
+        #[CliParameter('dry-run', 'Run handlers and save recipient-free preview drafts')]
         bool $dryRun = false,
         #[CliParameter('mail-id', 'Reprocess exactly one mail-client message ID')]
         ?string $mailId = null,
@@ -57,10 +57,10 @@ final class MailAutomationCommand
             : $automation->runMail($mailId, dryRun: $dryRun);
 
         $message = sprintf(
-            'processed=%d skipped=%d sent=%d errors=%d',
+            'processed=%d skipped=%d drafts=%d errors=%d',
             $report->processed,
             $report->skipped,
-            $report->indexedSent,
+            $report->draftsCreated,
             count($report->errors()),
         );
 
@@ -72,13 +72,34 @@ final class MailAutomationCommand
             'skipped' => $report->skipped,
             'actionRequired' => $report->actionRequired,
             'draftsCreated' => $report->draftsCreated,
-            'indexedSent' => $report->indexedSent,
             'errors' => count($report->errors()),
             'duration' => (hrtime(true) - $started) / 1e9,
         ]);
         if (!$report->successful()) {
             throw new \RuntimeException('Mail automation failed: ' . $message);
         }
+    }
+
+    /**
+     * Verify the configured resources without processing mail or invoking AI.
+     *
+     * @param string $bootstrap Bootstrap file returning MailAutomation.
+     * @param bool $debug Show detailed technical console logs.
+     * @throws \RuntimeException If bootstrap or any required resource check fails.
+     * @example vendor/bin/lack-mail-automation check
+     * @see MailAutomation::check()
+     */
+    public function check(
+        #[CliParameter('bootstrap', 'Bootstrap file returning MailAutomation')]
+        string $bootstrap = 'automail/bootstrap.php',
+        #[CliParameter('debug', 'Show detailed technical logs')]
+        bool $debug = false,
+    ): void {
+        $this->configureConsole(PhoreLogger::GetInstance(), $debug);
+        $automation = $this->loadBootstrap($bootstrap);
+        $this->configureConsole($automation->logger(), $debug);
+        $automation->check();
+        $automation->logger()->result('CHECK complete; no mail processed');
     }
 
     private function configureConsole(PhoreLogger $logger, bool $debug): void

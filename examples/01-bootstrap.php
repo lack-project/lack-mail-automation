@@ -8,20 +8,14 @@ use Lack\MailAutomation\MailAutomationConfig;
 use Phore\ObjectStore\Driver\FileSystemObjectStoreDriver;
 use Phore\ObjectStore\ObjectStore;
 
-$root = __DIR__ . '/var/contacts';
-
+// Create examples/var/contacts once with mode 0700 before starting the CLI.
 return MailAutomation::fromConfig(new MailAutomationConfig(
-    mailbox: __DIR__ . '/mailbox.yaml',
+    mailbox: __DIR__ . '/mailbox.yml',
     actionsDirectory: __DIR__ . '/actions',
+    lockFile: __DIR__ . '/var/mail-automation.lock',
     cardDav: new CardDavContactStore(
-        url: getenv('CARDDAV_URL') ?: 'https://dav.example.org/recruiting/contacts/',
-        username: getenv('CARDDAV_USER') ?: 'recruiting',
-        password: trim(file_get_contents('/run/secrets/carddav_password')),
-        storage: static function () use ($root): ObjectStore {
-            if (!is_dir($root) && !mkdir($root, 0700, true) && !is_dir($root)) {
-                throw new RuntimeException('Cannot create private contact storage: ' . $root);
-            }
-            return new ObjectStore(new FileSystemObjectStoreDriver($root));
-        },
+        url: 'https://recruiting@dav.example.org/recruiting/contacts/',
+        passwordFile: '/run/secrets/carddav_password',
+        storage: new ObjectStore(new FileSystemObjectStoreDriver(__DIR__ . '/var/contacts')),
     ),
 ));

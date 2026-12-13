@@ -8,26 +8,23 @@ use Lack\MailAutomation\Content\AiMail;
 use Lack\MailAutomation\Contact;
 use Lack\MailAutomation\Content\AiMailDraft;
 use Phore\AiHarness\Content\AiDocument;
-use Phore\AiHarness\Content\ContentType;
-use Phore\AiHarness\PromptType\MultiPrompt;
 use Phore\AiHarness\ToolType\CallbackTool;
 use Phore\AiHarness\ToolType\RecoverableToolException;
 use RuntimeException;
+use Phore\MailClient\MailboxFolder;
 
 /**
- * One incoming mail in a persistent agent case. Tools stage at most one
- * outcome; only the automation engine saves drafts and commits the turn.
+ * One incoming source with scoped mailbox tools and staged contact changes.
+ * At most one outcome is accepted; the automation engine owns delivery.
  */
 final class MailAgentTurn
 {
     private ?array $decision = null;
-    private bool $published = false;
 
     /** @param array<string,array<string,mixed>> $artifacts Previously published artifacts. */
     public function __construct(
         public readonly AiMail $mail,
         public readonly string $caseId,
-        public readonly string $workspace,
         public readonly string $recipient,
         public readonly Contact $contact,
         private array $artifacts = [],
@@ -38,73 +35,6 @@ final class MailAgentTurn
     public function tools(): array
     {
         return [
-            new CallbackTool(
-                fn (): string => json_encode(
-                    $this->mail->conversationSummary(),
-                    JSON_THROW_ON_ERROR,
-                ),
-                'get_mail_history',
-                'Read the actual observed Inbox/Sent history, not generated drafts.',
-            ),
-            new CallbackTool(
-                function (string $id): string {
-                    foreach ([...$this->mail->getHistory(), $this->mail->metadata] as $entry) {
-                        if ($entry->id === $id) {
-                            return $entry->content;
-                        }
-                    }
-                    throw new RecoverableToolException('Unknown message ID in this case.');
-                },
-                'get_mail_body',
-                'Read a complete observed mail by its ID from get_mail_history.',
-            ),
-            new CallbackTool(
-                function (string $id): MultiPrompt {
-                    foreach ($this->mail->getConversationAttachments() as $attachment) {
-                        if ($attachment->getId() === $id
-                            && ContentType::isSupported($attachment->contentType)) {
-                            return new MultiPrompt([$attachment->toPromptType()]);
-                        }
-                    }
-                    throw new RecoverableToolException('Unknown or unsupported case attachment.');
-                },
-                'get_attachment',
-                'Read an actual attachment by its ID in the mail history.',
-            ),
-            new CallbackTool(
-                function (string $markdown, string $artifact): string {
-                    if (trim($markdown) === '') {
-                        throw new RecoverableToolException('Reply body must not be empty.');
-                    }
-                    if ($artifact !== '') {
-                        $this->artifact($artifact);
-                    }
-                    return $this->stage([
-                        'kind' => 'reply', 'markdown' => $markdown, 'artifact' => $artifact,
-                    ]);
-                },
-                'draft_reply',
-                'Stage one reply to the verified applicant. Use an empty artifact for no attachment.',
-                singleCall: true,
-            ),
-            new CallbackTool(
-                function (string $subject, string $markdown, string $artifact): string {
-                    if (trim($subject) === '' || preg_match('/[\r\n\x00]/', $subject)
-                        || trim($markdown) === '') {
-                        throw new RecoverableToolException('Invalid draft subject or body.');
-                    }
-                    if ($artifact !== '') {
-                        $this->artifact($artifact);
-                    }
-                    return $this->stage([
-                        'kind' => 'mail', 'subject' => $subject,
-                        'markdown' => $markdown, 'artifact' => $artifact,
-                    ]);
-                },
-                'draft_mail',
-                'Stage a new draft only to the verified case recipient; no arbitrary recipients.',
-                singleCall: true,
-            ),
             new CallbackTool(
                 function (string $result, string $artifact, string $evidence): string {
                     if (trim($result) === '' || trim($evidence) === '') {
@@ -135,6 +65,37 @@ final class MailAgentTurn
         ];
     }
 
+    /**
+     * Accept a recipient-checked mailbox_compose intent as the single staged outcome.
+     * Application completion handoffs remain separate from model-selected recipients.
+     *
+     * @param array $intent Intent validated by MailboxToolSet.
+     * @return array{status:string} Staging result, never a delivery acknowledgement.
+     * @example $mailbox = $mail->mailboxTools($turn->compose(...));
+     * @see self::draft()
+     */
+    public function compose(array $intent): array
+    {
+        if (!in_array($intent['kind'], ['new', 'reply'], true)
+            || $intent['to'] !== [$this->recipient]
+            || $intent['cc'] !== [] || $intent['bcc'] !== []
+            || ($intent['kind'] === 'reply' && $intent['sourceId'] !== $this->mail->getId())) {
+            throw new RecoverableToolException(
+                'Contact drafts must address only the current verified recipient and reply to the current source.',
+            );
+        }
+        foreach ($intent['artifactIds'] as $name) {
+            $this->artifact($name);
+        }
+        $this->stage([
+            'kind' => $intent['kind'] === 'reply' ? 'reply' : 'mail',
+            'subject' => $intent['subject'],
+            'markdown' => $intent['body'],
+            'artifacts' => $intent['artifactIds'],
+        ]);
+        return ['status' => 'staged'];
+    }
+
     public function decision(): ?array
     {
         return $this->decision;
@@ -145,100 +106,88 @@ final class MailAgentTurn
         return $this->artifacts;
     }
 
-    public function hasPublishedArtifacts(): bool
-    {
-        return $this->published;
-    }
-
     /**
-     * Read a trusted application-selected workspace file, never an arbitrary
-     * path supplied by the model.
-     * @example $markdown = $turn->readWorkspaceFile('dossier.md');
-     * @see self::publishArtifact()
-     */
-    public function readWorkspaceFile(string $name): string
-    {
-        $this->assertName($name);
-        $path = $this->workspace . '/' . $name;
-        if (is_link($path) || !is_file($path) || filesize($path) > 2_000_000) {
-            throw new RecoverableToolException('Missing or oversized workspace file: ' . $name);
-        }
-        $bytes = file_get_contents($path);
-        if ($bytes === false) {
-            throw new RuntimeException('Cannot read agent workspace file: ' . $path);
-        }
-        return $bytes;
-    }
-
-    /**
-     * Publish immutable bytes generated by an application tool. Only published
-     * artifacts may be attached to a draft or referenced by a completion.
-     * @example $turn->publishArtifact('dossier.pdf', $pdf, 'application/pdf', 'dossier.md');
+     * Publish immutable application-generated bytes in this contact's storage.
+     * Changes persist only after successful processing; dry-run discards them.
+     * Source versions are application-owned, e.g. a hash of the current DTO projection.
+     *
+     * @param string $name Public attachment name.
+     * @param string $bytes Complete attachment bytes, at most 25 MB.
+     * @param string $mediaType Attachment MIME type.
+     * @param string|null $sourceVersion Version to compare on subsequent artifact() calls.
+     * @return string The attachment name for draft and completion tools.
+     * @throws RecoverableToolException If the name or content is invalid.
+     * @example $turn->publishArtifact('dossier.pdf', $pdf, 'application/pdf', $profileHash);
      * @see self::artifact()
      */
     public function publishArtifact(
         string $name,
         string $bytes,
         string $mediaType,
-        ?string $sourceFile = null,
+        ?string $sourceVersion = null,
     ): string {
-        $this->assertName($name);
+        if (!preg_match('/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/D', $name)) {
+            throw new RecoverableToolException('Invalid artifact name: ' . $name);
+        }
         if ($bytes === '' || strlen($bytes) > 25_000_000) {
-            throw new RecoverableToolException('Artifact is empty or exceeds the size limit.');
+            throw new RecoverableToolException('Artifact is empty or exceeds the size limit: ' . $name);
         }
         $hash = hash('sha256', $bytes);
-        $sourceHash = $sourceFile === null ? null : hash(
-            'sha256',
-            $this->readWorkspaceFile($sourceFile),
+        $this->contact->getStorage()->write(
+            'agent/' . $this->caseId . '/artifacts/' . $hash,
+            $bytes,
         );
-        $directory = $this->workspace . '/.artifacts';
-        if (is_link($directory)
-            || (!is_dir($directory) && !mkdir($directory, 0700) && !is_dir($directory))) {
-            throw new RuntimeException('Cannot create protected artifact directory: ' . $directory);
-        }
-        $path = $directory . '/' . $hash;
-        if (is_link($path)) {
-            throw new RuntimeException('Artifact path must not be a symlink: ' . $path);
-        }
-        if (!is_file($path)) {
-            if (file_put_contents($path, $bytes, LOCK_EX) !== strlen($bytes)) {
-                throw new RuntimeException('Cannot publish artifact: ' . $path);
-            }
-            chmod($path, 0600);
-        }
-        if (hash_file('sha256', $path) !== $hash) {
-            throw new RuntimeException('Artifact content mismatch: ' . $path);
-        }
         $this->artifacts[$name] = [
-            'hash' => $hash, 'mediaType' => $mediaType,
-            'sourceFile' => $sourceFile, 'sourceHash' => $sourceHash,
+            'hash' => $hash, 'mediaType' => $mediaType, 'sourceVersion' => $sourceVersion,
         ];
-        $this->published = true;
         return $name;
     }
 
-    /** @throws RecoverableToolException If missing or stale. */
-    public function artifact(string $name): AiDocument
+    /**
+     * Read exact published bytes, optionally requiring the current source version.
+     * Passing a changed version rejects the artifact without changing stored data.
+     *
+     * @param string $name Previously published attachment name.
+     * @param string|null $sourceVersion Current application version; null skips that check.
+     * @return AiDocument Verified attachment bytes.
+     * @throws RecoverableToolException If unknown, missing or from another source version.
+     * @throws RuntimeException If stored bytes no longer match their published hash.
+     * @example $pdf = $turn->artifact('dossier.pdf', $profileHash);
+     * @see self::forgetArtifact()
+     */
+    public function artifact(string $name, ?string $sourceVersion = null): AiDocument
     {
         $record = $this->artifacts[$name] ?? null;
         if (!is_array($record)) {
             throw new RecoverableToolException('Unknown published artifact: ' . $name);
         }
-        if ($record['sourceFile'] !== null && hash(
-            'sha256',
-            $this->readWorkspaceFile($record['sourceFile']),
-        ) !== $record['sourceHash']) {
-            throw new RecoverableToolException('Artifact is stale; render the current source first.');
+        if ($sourceVersion !== null && ($record['sourceVersion'] ?? null) !== $sourceVersion) {
+            throw new RecoverableToolException('Artifact source changed; render it again: ' . $name);
         }
-        $path = $this->workspace . '/.artifacts/' . $record['hash'];
-        if (!is_file($path) || is_link($path)) {
-            throw new RuntimeException('Published artifact is missing: ' . $path);
+        $storage = $this->contact->getStorage();
+        $path = 'agent/' . $this->caseId . '/artifacts/' . $record['hash'];
+        if (!$storage->exists($path)) {
+            throw new RecoverableToolException('Published artifact is missing; render it again: ' . $name);
         }
-        $bytes = file_get_contents($path);
-        if ($bytes === false || hash('sha256', $bytes) !== $record['hash']) {
+        $bytes = $storage->read($path);
+        if (hash('sha256', $bytes) !== $record['hash']) {
             throw new RuntimeException('Published artifact bytes changed: ' . $path);
         }
         return new AiDocument($bytes, $name, $record['mediaType']);
+    }
+
+    /**
+     * Remove an artifact from the current turn's draft/completion choices.
+     * Previously published bytes remain in contact storage.
+     * Call this from prepareContact() when application data changed.
+     *
+     * @param string $name Artifact to invalidate; unknown names are harmless.
+     * @example $turn->forgetArtifact('dossier.pdf');
+     * @see MailAgentAction::prepareContact()
+     */
+    public function forgetArtifact(string $name): void
+    {
+        unset($this->artifacts[$name]);
     }
 
     /**
@@ -250,35 +199,64 @@ final class MailAgentTurn
      */
     public function isReplyToSentArtifact(string $name): bool
     {
-        $artifact = $this->artifact($name);
-        $hash = hash('sha256', $artifact->rawData);
-        $current = $this->mail->metadata;
-        $latest = null;
-        foreach ($this->mail->getHistory() as $entry) {
-            if ($entry->direction !== 'outgoing'
-                || array_map('strtolower', $entry->to) !== [$this->recipient]
-                || $entry->cc !== []
-                || ($entry->date ?? $entry->observedAt) > ($current->date ?? $current->observedAt)) {
-                continue;
-            }
-            $latest = $entry;
-        }
-        if ($latest === null || $latest->messageId === null
-            || $current->inReplyTo !== $latest->messageId) {
+        if ($this->mail->date === null || $this->mail->inReplyTo === null) {
             return false;
         }
-        $ids = array_column($latest->attachments, 'id');
-        foreach ($this->mail->getConversationAttachments() as $document) {
-            if (in_array($document->getId(), $ids, true)
-                && $document->contentType === $artifact->contentType
-                && hash('sha256', $document->rawData) === $hash) {
+        $artifact = $this->artifact($name);
+        $latest = null;
+        $cursor = '';
+        $ambiguous = false;
+        $own = strtolower($this->mail->context->client->fromAddress()->getAddress());
+        do {
+            $page = $this->mail->mailbox->search(
+                folder: $this->mail->context->client->folder(MailboxFolder::Sent),
+                from: [$own],
+                recipients: [$this->recipient],
+                cursor: $cursor,
+            );
+            foreach ($page['messages'] as $entry) {
+                if (array_map('strtolower', $entry['to']) !== [$this->recipient] || $entry['cc'] !== []
+                    || $entry['bcc'] !== []) {
+                    continue;
+                }
+                if ($entry['date'] === null) {
+                    return false;
+                }
+                $date = new \DateTimeImmutable($entry['date']);
+                if ($date > $this->mail->date) {
+                    continue;
+                }
+                if ($latest === null || $date > new \DateTimeImmutable($latest['date'])) {
+                    $latest = $entry;
+                    $ambiguous = false;
+                } elseif ($date == new \DateTimeImmutable($latest['date'])
+                    && $entry['id'] !== $latest['id']) {
+                    $ambiguous = true;
+                }
+            }
+            $cursor = $page['nextCursor'] ?? '';
+        } while ($page['hasMore']);
+        if ($latest === null || $ambiguous || $latest['messageId'] === null
+            || $latest['messageId'] !== $this->mail->inReplyTo) {
+            return false;
+        }
+
+        // Nur Anhänge der tatsächlich letzten gesendeten Mail prüfen.
+        $hash = hash('sha256', $artifact->rawData);
+        foreach ($latest['attachments'] as $attachment) {
+            if ($attachment['mediaType'] !== $artifact->contentType) {
+                continue;
+            }
+            $result = $this->mail->mailbox->extractAttachment($latest['id'], $attachment['id']);
+            $document = $this->mail->extractedDocument($result['resource']['resourceId']);
+            if (hash_equals($hash, hash('sha256', $document->rawData))) {
                 return true;
             }
         }
         return false;
     }
 
-    /** Build the staged applicant draft after the task has finished. */
+    /** Build the staged contact draft after the task has finished. */
     public function draft(): AiMailDraft
     {
         $decision = $this->decision;
@@ -291,8 +269,8 @@ final class MailAgentTurn
             draftSubject: $reply ? null : $decision['subject'],
             id: 'agent-draft:' . hash('sha256', $this->caseId . $this->mail->getId()),
         );
-        if ($decision['artifact'] !== '') {
-            $draft = $draft->attach($this->artifact($decision['artifact']));
+        foreach ($decision['artifacts'] as $name) {
+            $draft = $draft->attach($this->artifact($name));
         }
         return $draft;
     }
@@ -306,10 +284,4 @@ final class MailAgentTurn
         return 'Outcome staged. Finish this task; delivery happens only after validation.';
     }
 
-    private function assertName(string $name): void
-    {
-        if (!preg_match('/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/D', $name)) {
-            throw new RecoverableToolException('Invalid case file or artifact name.');
-        }
-    }
 }

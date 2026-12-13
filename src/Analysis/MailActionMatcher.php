@@ -6,7 +6,6 @@ namespace Lack\MailAutomation\Analysis;
 
 use InvalidArgumentException;
 use Lack\MailAutomation\Agent\MailAgentAction;
-use Lack\MailAutomation\Attributes\OnFolderAutomation;
 use Lack\MailAutomation\Attributes\OnMailAction;
 use Lack\MailAutomation\Content\AiMail;
 use Lack\MailAutomation\Contact;
@@ -31,12 +30,8 @@ final class MailActionMatcher
         object|array $rules,
         private array $aiOptions = [],
         private bool $flagUnhandled = false,
-        private int $maxContextBytes = 250_000,
     ) {
         AiOptions::fromArray($aiOptions);
-        if ($maxContextBytes < 1) {
-            throw new InvalidArgumentException('Matcher context limit must be positive.');
-        }
 
         $objects = is_array($rules) ? $rules : [$rules];
         if ($objects === [] || !array_is_list($objects)) {
@@ -121,6 +116,28 @@ final class MailActionMatcher
         if ($agent !== ($config->skillsDirectory !== null)) {
             throw new InvalidArgumentException('Agent actions require a skills directory and MailAgentAction: ' . $id);
         }
+        if ($agent) {
+            $directory = $config->skillsDirectory;
+            if (!is_dir($directory) || !is_readable($directory)) {
+                throw new InvalidArgumentException('Cannot read skills directory for action ' . $id . ': ' . $directory);
+            }
+            $found = false;
+            foreach (new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator(
+                $directory,
+                \FilesystemIterator::SKIP_DOTS,
+            )) as $file) {
+                if ($file->getFilename() !== 'SKILL.md') {
+                    continue;
+                }
+                if (!$file->isFile() || !$file->isReadable() || $file->isLink()) {
+                    throw new InvalidArgumentException('Cannot read action skill: ' . $file->getPathname());
+                }
+                $found = true;
+            }
+            if (!$found) {
+                throw new InvalidArgumentException('No SKILL.md found for action ' . $id . ': ' . $directory);
+            }
+        }
         $this->actions[$id] = [
             'agent' => $agent,
             'condition' => $config->condition,
@@ -151,18 +168,6 @@ final class MailActionMatcher
         MailContext $context,
         array $excluded = [],
     ): ?string {
-        if (!$mail->metadata->complete || $mail->missingReferences !== []) {
-            return null;
-        }
-        foreach ($mail->getHistory() as $entry) {
-            if (!$entry->complete) {
-                return null;
-            }
-        }
-        if (strlen(json_encode($mail->conversationSummary(), JSON_THROW_ON_ERROR)) > $this->maxContextBytes) {
-            return null;
-        }
-
         // Deterministic scope and DTO filters run before invoking the model.
         $groups = [];
         foreach ($this->actions as $id => $action) {
@@ -170,7 +175,7 @@ final class MailActionMatcher
                 continue;
             }
             $folder = $action['folder'] instanceof Folder
-                ? $action['folder']->resolve($context->mailbox->client)
+                ? $action['folder']->resolve($context->client)
                 : $action['folder'];
             if ($folder !== $context->folder || !$this->eligible($action, $context)) {
                 continue;
@@ -208,12 +213,12 @@ final class MailActionMatcher
     {
         $contact = $context->contact;
         if ($action['scope'] === 'unknown') {
-            return $contact === null && !$context->contactResolution->needsReview();
+            return $contact === null && !$context->contactAmbiguous;
         }
         if ($action['scope'] !== 'contact') {
             return true;
         }
-        if ($contact === null || $context->contactResolution->needsReview()) {
+        if ($contact === null || $context->contactAmbiguous) {
             return false;
         }
         $data = $contact->getData();
@@ -242,7 +247,7 @@ final class MailActionMatcher
                 $name === AiMail::class => $mail,
                 $name === MailContext::class => $context,
                 $name === Contact::class => $context->contact,
-                $name === Contacts::class => $context->mailbox->contacts,
+                $name === Contacts::class => $context->contacts,
                 is_a($name, ContactData::class, true) => $context->contact?->getData(),
                 default => throw new InvalidArgumentException('Unsupported action parameter: ' . $parameter->getName()),
             };
@@ -254,16 +259,17 @@ final class MailActionMatcher
         return $args;
     }
 
-    #[OnFolderAutomation(Folder::Inbox, automationId: 'ai-mail-actions')]
     public function __invoke(
         Email $mail,
         MailContext $context,
     ): MailAction {
-        $content = $context->mailContent
-            ?? throw new \LogicException(
-                'Configure MailAutomation with mailAnalyzer before registering mail actions.',
-            );
+        $options = $this->aiOptions;
+        $options['debug_log'] ??= new HarnessLogAdapter($context->logger->scope('ai'));
+        $content = new AiMail($context, $options);
+        $context->mailContent = $content;
         $excluded = [];
+        $knownContact = $context->contact?->id;
+        $knownEmails = $context->contact?->getData()->emailAddresses;
         $context->routingEvaluated = true;
         while (true) {
             $id = $this->select($content, $context, $excluded);
@@ -283,7 +289,15 @@ final class MailActionMatcher
             if (!$result->isPass()) {
                 return $result;
             }
-            // A passing action may have created or updated the contact.
+            // Nach einer expliziten Kontaktzuordnung neue unveränderliche Policies binden.
+            $nextContact = $context->contact?->id;
+            $nextEmails = $context->contact?->getData()->emailAddresses;
+            if ($nextContact !== $knownContact || $nextEmails !== $knownEmails) {
+                $content = new AiMail($context, $options);
+                $context->mailContent = $content;
+                $knownContact = $nextContact;
+                $knownEmails = $nextEmails;
+            }
             $excluded[] = $id;
         }
     }
