@@ -20,6 +20,7 @@ use Phore\Log\LogLevelEnum;
 use Phore\Log\PhoreLogger;
 use Phore\MailClient\Email;
 use Phore\MailClient\Internal\SyncTransport;
+use Phore\MailClient\Internal\PagedTransport;
 use Phore\MailClient\MailClient;
 use PHPUnit\Framework\TestCase;
 
@@ -716,7 +717,7 @@ final class MailAutomationTest extends TestCase
     }
 }
 
-final class TestSyncTransport implements SyncTransport
+final class TestSyncTransport implements SyncTransport, PagedTransport
 {
     public string $folder = 'INBOX';
     public int $validity = 7;
@@ -743,7 +744,7 @@ final class TestSyncTransport implements SyncTransport
             throw new \RuntimeException('Missing folder: ' . $folder);
         }
         $this->folder = $folder;
-        return ['uidvalidity' => $this->validity];
+        return ['uidvalidity' => $this->validity, 'uidnext' => max([0, ...array_keys($this->messages[$folder])]) + 1];
     }
 
     public function folderExists(string $folder): bool
@@ -807,6 +808,19 @@ final class TestSyncTransport implements SyncTransport
             return $this->headers[$this->folder][$uid] ?? '';
         }
         return $this->bodyParts[$this->folder][$uid][$section] ?? '';
+    }
+
+    public function readPart(int $uid, string $section, int $offset, int $length): string
+    {
+        return substr($this->part($uid, $section, 25_000_000), $offset, $length);
+    }
+
+    public function checkAccess(string $folder): array
+    {
+        if (!$this->folderExists($folder)) {
+            throw new \RuntimeException('Missing folder: ' . $folder);
+        }
+        return ['read' => true, 'write' => true, 'append' => true, 'flags' => true, 'reason' => null];
     }
 
     public function append(string $folder, string $mime): void

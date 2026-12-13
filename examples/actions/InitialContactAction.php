@@ -18,10 +18,7 @@ final class InitialContactAction
 {
     public function __invoke(AiMail $mail, MailContext $context): MailAction
     {
-        $replyTo = array_map(
-            static fn ($address): string => strtolower($address->getAddress()),
-            $mail->getOriginalMail()->replyTo(),
-        );
+        $replyTo = $mail->replyTo;
         if (count($mail->from) !== 1
             || ($replyTo !== [] && $replyTo !== [strtolower($mail->from[0])])) {
             return MailActions::actionRequired();

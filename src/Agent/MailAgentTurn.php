@@ -8,15 +8,14 @@ use Lack\MailAutomation\Content\AiMail;
 use Lack\MailAutomation\Contact;
 use Lack\MailAutomation\Content\AiMailDraft;
 use Phore\AiHarness\Content\AiDocument;
-use Phore\AiHarness\Content\ContentType;
-use Phore\AiHarness\PromptType\MultiPrompt;
 use Phore\AiHarness\ToolType\CallbackTool;
 use Phore\AiHarness\ToolType\RecoverableToolException;
 use RuntimeException;
+use Phore\MailClient\MailboxFolder;
 
 /**
- * One incoming mail with current contact data and fresh IMAP history. Tools stage at most one
- * outcome; only the automation engine saves drafts and commits the turn.
+ * One incoming source with scoped mailbox tools and staged contact changes.
+ * At most one outcome is accepted; the automation engine owns delivery.
  */
 final class MailAgentTurn
 {
@@ -36,73 +35,6 @@ final class MailAgentTurn
     public function tools(): array
     {
         return [
-            new CallbackTool(
-                fn (): string => json_encode(
-                    $this->mail->conversationSummary(),
-                    JSON_THROW_ON_ERROR,
-                ),
-                'get_mail_history',
-                'Read the actual Inbox/Sent history; drafts are not sent messages.',
-            ),
-            new CallbackTool(
-                function (string $id): string {
-                    foreach ([...$this->mail->getHistory(), $this->mail->metadata] as $entry) {
-                        if ($entry->id === $id) {
-                            return $entry->content;
-                        }
-                    }
-                    throw new RecoverableToolException('Unknown message ID in this case.');
-                },
-                'get_mail_body',
-                'Read a complete observed mail by its ID from get_mail_history.',
-            ),
-            new CallbackTool(
-                function (string $id): MultiPrompt {
-                    foreach ($this->mail->getConversationAttachments() as $attachment) {
-                        if ($attachment->getId() === $id
-                            && ContentType::isSupported($attachment->contentType)) {
-                            return new MultiPrompt([$attachment->toPromptType()]);
-                        }
-                    }
-                    throw new RecoverableToolException('Unknown or unsupported case attachment.');
-                },
-                'get_attachment',
-                'Read an actual attachment by its ID in the mail history.',
-            ),
-            new CallbackTool(
-                function (string $markdown, string $artifact): string {
-                    if (trim($markdown) === '') {
-                        throw new RecoverableToolException('Reply body must not be empty.');
-                    }
-                    if ($artifact !== '') {
-                        $this->artifact($artifact);
-                    }
-                    return $this->stage([
-                        'kind' => 'reply', 'markdown' => $markdown, 'artifact' => $artifact,
-                    ]);
-                },
-                'draft_reply',
-                'Stage one reply to the verified contact. Use an empty artifact for no attachment.',
-                singleCall: true,
-            ),
-            new CallbackTool(
-                function (string $subject, string $markdown, string $artifact): string {
-                    if (trim($subject) === '' || preg_match('/[\r\n\x00]/', $subject)
-                        || trim($markdown) === '') {
-                        throw new RecoverableToolException('Invalid draft subject or body.');
-                    }
-                    if ($artifact !== '') {
-                        $this->artifact($artifact);
-                    }
-                    return $this->stage([
-                        'kind' => 'mail', 'subject' => $subject,
-                        'markdown' => $markdown, 'artifact' => $artifact,
-                    ]);
-                },
-                'draft_mail',
-                'Stage a new draft only to the verified case recipient; no arbitrary recipients.',
-                singleCall: true,
-            ),
             new CallbackTool(
                 function (string $result, string $artifact, string $evidence): string {
                     if (trim($result) === '' || trim($evidence) === '') {
@@ -131,6 +63,37 @@ final class MailAgentTurn
                 singleCall: true,
             ),
         ];
+    }
+
+    /**
+     * Accept a recipient-checked mailbox_compose intent as the single staged outcome.
+     * Application completion handoffs remain separate from model-selected recipients.
+     *
+     * @param array $intent Intent validated by MailboxToolSet.
+     * @return array{status:string} Staging result, never a delivery acknowledgement.
+     * @example $mailbox = $mail->mailboxTools($turn->compose(...));
+     * @see self::draft()
+     */
+    public function compose(array $intent): array
+    {
+        if (!in_array($intent['kind'], ['new', 'reply'], true)
+            || $intent['to'] !== [$this->recipient]
+            || $intent['cc'] !== [] || $intent['bcc'] !== []
+            || ($intent['kind'] === 'reply' && $intent['sourceId'] !== $this->mail->getId())) {
+            throw new RecoverableToolException(
+                'Contact drafts must address only the current verified recipient and reply to the current source.',
+            );
+        }
+        foreach ($intent['artifactIds'] as $name) {
+            $this->artifact($name);
+        }
+        $this->stage([
+            'kind' => $intent['kind'] === 'reply' ? 'reply' : 'mail',
+            'subject' => $intent['subject'],
+            'markdown' => $intent['body'],
+            'artifacts' => $intent['artifactIds'],
+        ]);
+        return ['status' => 'staged'];
     }
 
     public function decision(): ?array
@@ -236,28 +199,57 @@ final class MailAgentTurn
      */
     public function isReplyToSentArtifact(string $name): bool
     {
-        $artifact = $this->artifact($name);
-        $hash = hash('sha256', $artifact->rawData);
-        $current = $this->mail->metadata;
-        $latest = null;
-        foreach ($this->mail->getHistory() as $entry) {
-            if ($entry->direction !== 'outgoing'
-                || array_map('strtolower', $entry->to) !== [$this->recipient]
-                || $entry->cc !== [] || $entry->bcc !== []
-                || ($entry->date ?? $entry->observedAt) > ($current->date ?? $current->observedAt)) {
-                continue;
-            }
-            $latest = $entry;
-        }
-        if ($latest === null || $latest->messageId === null
-            || $current->inReplyTo !== $latest->messageId) {
+        if ($this->mail->date === null || $this->mail->inReplyTo === null) {
             return false;
         }
-        $ids = array_column($latest->attachments, 'id');
-        foreach ($this->mail->getConversationAttachments() as $document) {
-            if (in_array($document->getId(), $ids, true)
-                && $document->contentType === $artifact->contentType
-                && hash('sha256', $document->rawData) === $hash) {
+        $artifact = $this->artifact($name);
+        $latest = null;
+        $cursor = '';
+        $ambiguous = false;
+        $own = strtolower($this->mail->context->client->fromAddress()->getAddress());
+        do {
+            $page = $this->mail->mailbox->search(
+                folder: $this->mail->context->client->folder(MailboxFolder::Sent),
+                from: [$own],
+                recipients: [$this->recipient],
+                cursor: $cursor,
+            );
+            foreach ($page['messages'] as $entry) {
+                if (array_map('strtolower', $entry['to']) !== [$this->recipient] || $entry['cc'] !== []
+                    || $entry['bcc'] !== []) {
+                    continue;
+                }
+                if ($entry['date'] === null) {
+                    return false;
+                }
+                $date = new \DateTimeImmutable($entry['date']);
+                if ($date > $this->mail->date) {
+                    continue;
+                }
+                if ($latest === null || $date > new \DateTimeImmutable($latest['date'])) {
+                    $latest = $entry;
+                    $ambiguous = false;
+                } elseif ($date == new \DateTimeImmutable($latest['date'])
+                    && $entry['id'] !== $latest['id']) {
+                    $ambiguous = true;
+                }
+            }
+            $cursor = $page['nextCursor'] ?? '';
+        } while ($page['hasMore']);
+        if ($latest === null || $ambiguous || $latest['messageId'] === null
+            || $latest['messageId'] !== $this->mail->inReplyTo) {
+            return false;
+        }
+
+        // Nur Anhänge der tatsächlich letzten gesendeten Mail prüfen.
+        $hash = hash('sha256', $artifact->rawData);
+        foreach ($latest['attachments'] as $attachment) {
+            if ($attachment['mediaType'] !== $artifact->contentType) {
+                continue;
+            }
+            $result = $this->mail->mailbox->extractAttachment($latest['id'], $attachment['id']);
+            $document = $this->mail->extractedDocument($result['resource']['resourceId']);
+            if (hash_equals($hash, hash('sha256', $document->rawData))) {
                 return true;
             }
         }
@@ -277,8 +269,8 @@ final class MailAgentTurn
             draftSubject: $reply ? null : $decision['subject'],
             id: 'agent-draft:' . hash('sha256', $this->caseId . $this->mail->getId()),
         );
-        if ($decision['artifact'] !== '') {
-            $draft = $draft->attach($this->artifact($decision['artifact']));
+        foreach ($decision['artifacts'] as $name) {
+            $draft = $draft->attach($this->artifact($name));
         }
         return $draft;
     }

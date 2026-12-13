@@ -11,6 +11,7 @@ use Phore\ObjectStore\ObjectStore;
 use Phore\ObjectStore\Driver\FileSystemObjectStoreDriver;
 use Phore\MailClient\Email;
 use Phore\MailClient\Internal\SyncTransport;
+use Phore\MailClient\Internal\PagedTransport;
 use Phore\MailClient\MailClient;
 use PHPUnit\Framework\TestCase;
 
@@ -145,6 +146,7 @@ final class ManagedFolderMoveTest extends TestCase
     {
         $transport = new ManagedFolderSyncTransport();
         $client = new MailClient($transport,'managed-folder-test',from:'me@example.org',managedFolders:$managedFolders);
+        $client->provisionManagedFolders();
         return [new MailAutomation($client,$this->objectStore),$transport];
     }
 
@@ -154,7 +156,7 @@ final class ManagedFolderMoveTest extends TestCase
     }
 }
 
-final class ManagedFolderSyncTransport implements SyncTransport
+final class ManagedFolderSyncTransport implements SyncTransport, PagedTransport
 {
     public string $folder = 'INBOX';
     public int $validity = 7;
@@ -175,7 +177,7 @@ final class ManagedFolderSyncTransport implements SyncTransport
     {
         if (!isset($this->messages[$folder])) { throw new \RuntimeException('Missing folder: ' . $folder); }
         $this->folder = $folder;
-        return ['uidvalidity'=>$this->validity];
+        return ['uidvalidity' => $this->validity, 'uidnext' => max([0, ...array_keys($this->messages[$folder])]) + 1];
     }
 
     public function folderExists(string $folder): bool { return isset($this->messages[$folder]); }
@@ -199,6 +201,19 @@ final class ManagedFolderSyncTransport implements SyncTransport
 
     public function part(int $uid, string $section, int $maxBytes): string
     { return $section === 'HEADER' ? ($this->headers[$this->folder][$uid] ?? '') : ''; }
+
+    public function readPart(int $uid, string $section, int $offset, int $length): string
+    {
+        return substr($this->part($uid, $section, 25_000_000), $offset, $length);
+    }
+
+    public function checkAccess(string $folder): array
+    {
+        if (!$this->folderExists($folder)) {
+            throw new \RuntimeException('Missing folder: ' . $folder);
+        }
+        return ['read' => true, 'write' => true, 'append' => true, 'flags' => true, 'reason' => null];
+    }
 
     public function append(string $folder, string $mime): void { throw new \LogicException('Unexpected append.'); }
 

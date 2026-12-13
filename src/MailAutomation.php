@@ -62,7 +62,6 @@ final class MailAutomation
         private ?CardDavContactStore $contactStore = null,
         ?DraftSender $sender = null,
         ?PhoreLogger $logger = null,
-        private ?Analysis\MailAnalyzer $mailAnalyzer = null,
         Folder|string $inboxFolder = Folder::Inbox,
         Folder|string $sentFolder = Folder::Sent,
         private ?string $lockFile = null,
@@ -96,7 +95,6 @@ final class MailAutomation
             objectStore: $config->cardDav->objectStore(),
             contactStore: $config->cardDav,
             logger: $config->logger,
-            mailAnalyzer: new Analysis\MailAnalyzer(aiOptions: $config->aiOptions),
             lockFile: $config->lockFile,
             historyFolders: $config->historyFolders,
         );
@@ -152,10 +150,8 @@ final class MailAutomation
      * @param object|list<object> $rules Objects with public #[OnMailAction] methods.
      * @param array<string,mixed> $aiOptions Options passed to phore/ai-harness.
      * @param bool $flagUnhandled Mark uncertain/unmatched mail for manual review.
-     * @param int $maxContextBytes Summary context byte ceiling; never silently truncated.
      * @param int $priority Priority relative to legacy folder rules.
      * @param string $automationId Unique registration group ID.
-     * @throws \LogicException When no MailAnalyzer is configured.
      * @throws \InvalidArgumentException For invalid or duplicate registrations.
      * @example $automation->addMailActions([new LeadActions(), new ProfileActions()]);
      * @see Attributes\OnMailAction
@@ -164,19 +160,14 @@ final class MailAutomation
         object|array $rules,
         array $aiOptions = [],
         bool $flagUnhandled = false,
-        int $maxContextBytes = 100_000,
         int $priority = 0,
         string $automationId = 'ai-mail-actions',
     ): self {
-        if ($this->mailAnalyzer === null) {
-            throw new \LogicException('Configure MailAutomation with mailAnalyzer before registering mail actions.');
-        }
         if (trim($automationId) === '') {
             throw new \InvalidArgumentException('Mail action automationId must not be empty.');
         }
         $matcher = new Analysis\MailActionMatcher(
-            $rules, $aiOptions, $flagUnhandled, $maxContextBytes,
-            analyzer: $this->mailAnalyzer,
+            $rules, $aiOptions, $flagUnhandled,
         );
         $folders = [];
         foreach ($matcher->folders() as $folder) {
@@ -202,13 +193,11 @@ final class MailAutomation
         object $action,
         array $aiOptions = [],
         bool $flagUnhandled = false,
-        int $maxContextBytes = 100_000,
     ): self {
         return $this->addMailActions(
             [$action],
             $aiOptions,
             $flagUnhandled,
-            $maxContextBytes,
             automationId: 'ai-mail-action:' . hash('sha256', $action::class),
         );
     }
@@ -225,7 +214,6 @@ final class MailAutomation
         string $pattern = '*Action.php',
         array $aiOptions = [],
         bool $flagUnhandled = false,
-        int $maxContextBytes = 100_000,
     ): self {
         if (!is_dir($directory)) {
             throw new \InvalidArgumentException('Automation directory does not exist: ' . $directory);
@@ -291,7 +279,6 @@ final class MailAutomation
             $actions,
             $aiOptions,
             $flagUnhandled,
-            $maxContextBytes,
             automationId: 'ai-mail-scan:' . hash('sha256', realpath($directory) . "\0" . $pattern),
         );
     }
@@ -453,8 +440,9 @@ final class MailAutomation
      * Check address-book access, document storage and readable mail folders.
      *
      * No mail or AI is processed. ObjectStore probes are removed. CardDAV must
-     * report read/write privileges; IMAP write rights are checked by actual
-     * operations because the mail-client has no public rights API.
+     * report read/write privileges. IMAP checks require readable source folders,
+     * append rights for Drafts and flag rights for action folders. Unknown IMAP
+     * rights are reported explicitly; this check does not create folders.
      *
      * @throws \RuntimeException For an unavailable resource or permission.
      * @example $automation->check();
@@ -478,12 +466,35 @@ final class MailAutomation
         }
         $this->deliveries->check();
         $this->logger->info('Check      Delivery journal read/write OK');
-        $folders = [...$this->sourceFolders(), $this->client->folder(MailboxFolder::Drafts)];
-        foreach (array_unique($folders) as $folder) {
-            $this->client->syncFolder($folder, null, 1);
+        $drafts = $this->client->folder(MailboxFolder::Drafts);
+        $folders = array_values(array_unique([...$this->sourceFolders(), $drafts]));
+        $access = $this->client->checkAccess($folders);
+        foreach ($folders as $folder) {
+            $rights = $access[$folder];
+            if (!$rights['read']) {
+                throw new \RuntimeException('IMAP read access denied for folder: ' . $folder);
+            }
+            $required = [];
+            if ($folder === $drafts) {
+                $required[] = 'append';
+            }
+            if (in_array($folder, $this->actionFolders(), true)) {
+                $required[] = 'flags';
+            }
+            foreach ($required as $operation) {
+                if ($rights[$operation] === false) {
+                    throw new \RuntimeException(
+                        'IMAP ' . $operation . ' access denied for folder: ' . $folder,
+                    );
+                }
+                if ($rights[$operation] === null) {
+                    $this->logger->warning('Check      IMAP {} rights unknown for {}: {}', [
+                        $operation, $folder, $rights['reason'] ?? 'server did not report rights',
+                    ]);
+                }
+            }
             $this->logger->info('Check      IMAP folder {} readable', [$folder]);
         }
-        $this->logger->debug('IMAP APPEND/STORE rights are checked by actual operations; mail-client has no rights API.');
     }
 
     private function acquireRunLock(): void
@@ -597,16 +608,11 @@ final class MailAutomation
         }
         $log->info('Contact    {}', [$ambiguous ? 'ambiguous' : ($contact === null ? 'unknown' : 'known_address')]);
         $historyFolders = $this->sourceFolders();
-        $content = $this->mailAnalyzer?->withDefaultLogger($log)->analyze(
-            $mail, $this->client, $direction,
-            knownContactEmails: $contact?->getData()->emailAddresses,
-            historyFolders: $historyFolders,
-        );
         $context = new MailContext(
             mail: $mail, folder: $folder, direction: $direction, contact: $contact,
             logger: $log, dryRun: $dryRun, client: $this->client,
             contacts: $this->contactStore === null ? null : new Contacts($this->contactStore),
-            mailContent: $content, contactAmbiguous: $ambiguous, historyFolders: $historyFolders,
+            contactAmbiguous: $ambiguous, historyFolders: $historyFolders,
         );
 
         $actions = null;

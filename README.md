@@ -33,7 +33,7 @@ the body. Contact, document and source-flag changes are discarded.
 | Data | Source of truth |
 |---|---|
 | Contact identity, verified addresses, profile and workflow status | CardDAV contact UID and typed DTO |
-| Incoming and sent correspondence, including attachments | IMAP, read again for each turn |
+| Incoming and sent correspondence, including attachments | IMAP, retrieved on demand through scoped tools |
 | Processing status | IMAP processed/error/action-required flags |
 | Contact documents and agent artifact manifests | Private ObjectStore |
 | Unfinished external delivery | Small temporary ObjectStore marker |
@@ -50,21 +50,34 @@ including unrelated subjects and reply chains. To, Cc and Bcc are considered.
 Other participants are excluded; unknown senders receive only the current
 mail as context. Reply headers never create contacts or add aliases.
 
-Managed folders and registered action folders are included automatically.
-Add other archives with `MailAutomationConfig(historyFolders: ['Archive'])`.
-Drafts and deleted messages are excluded. Identical folder copies are
-deduplicated; conflicting copies of the same Message-ID fail explicitly.
-RFC Message-ID, In-Reply-To and References remain ordinary message metadata
-for replies and evidence, without a separate thread model.
+Managed and registered action folders are available to the policy.
+Add archives with `MailAutomationConfig(historyFolders: ['Archive'])`.
+Drafts and deleted messages are excluded. Each mailbox location keeps its
+own ID; archive copies are not silently merged into synthetic messages.
+RFC Message-ID, In-Reply-To and References remain ordinary metadata.
 
-History is available on the first run; no indexing pass is needed.
-The mail-client currently reads complete folders through `syncFolder()`
-and allows at most 10,000 messages per folder. Large folders or exceeded
-context limits stop processing instead of silently omitting sources.
-Default source budgets are 1 MB of contact text, 10 MB per attachment and
-20 MB of attachments in total. The routing index contains labelled body
-excerpts; complete bodies and supported attachments remain available to AI.
-No preliminary AI summary request is made for every old mail.
+The AI initially receives the source IMAP ID, contact UID and task. Tools
+provide the evidence:
+
+| Tool | Result |
+|---|---|
+| `mailbox_search` | Header-only search, with a continuation cursor |
+| `mailbox_open` | Full body text including quotes, in bounded pages |
+| `mailbox_extract_attachment` | Selected bytes staged under contact `documents/`; returns a resource ID |
+| `mailbox_compose` | One recipient-checked draft intent in a MailAgentAction |
+| `carddav_search` / `carddav_read` | Exact contact lookup with an explicit field projection |
+
+`mailbox_open` defaults to ten lines and 8 KiB for the complete JSON response.
+`nextCursor` continues the same text without removing quotes, forwards or
+signatures. `hasMore: false` means the end was reached; a source-work limit
+returns an explicit continuation status. Search and opening recheck policy.
+Toolset defaults also bound calls, source bytes and selected attachments;
+see the [Mailbox tool contract](https://github.com/phore/phore-ai-harness/blob/feat/scoped-mailbox-tools/src/Tools/Mailbox/README.md).
+
+No history, source index or attachment collection is built before routing.
+No quote parser, SQL history or provider session is required. Applications
+explicitly read selected document resources; PDF/image conversion may need
+the complete selected file within its own size limit.
 
 ## Actions
 
@@ -86,7 +99,7 @@ the configured `ContactData` subclass by parameter type.
 unambiguous unknown sender; `'mail'` permits a generic action.
 Strict DTO filters run before AI. Highest priority is evaluated first.
 After a staged contact or alias change followed by `pass()`, the next
-action receives freshly selected correspondence.
+action receives new immutable mailbox/contact policies.
 
 See the small examples in order:
 
@@ -130,9 +143,11 @@ CardDAV must report `current-user-privilege-set`; absent privilege
 information fails visibly. Checks never create a test contact.
 ObjectStore probes are removed after readback.
 
-IMAP folder readability is checked without changing mail.
-The mail-client has no public APPEND/STORE-rights API, so IMAP write
-permissions are still verified by the actual operation.
+IMAP checks use EXAMINE and reported rights without fetching message bodies.
+Denied required APPEND/flag rights stop startup. Unknown rights are logged
+explicitly and remain subject to the actual write operation. Provision missing
+managed folders explicitly with `MailClient::provisionManagedFolders()` during
+setup; neither construction nor the resource check creates folders.
 
 CardDAV, ObjectStore and IMAP/SMTP cannot share a transaction.
 Before contact commit and external delivery, the engine writes a small
@@ -174,8 +189,11 @@ This is a breaking simplification. Remove the SQLite/PDO setup,
 `ThreadContactPolicy` and `ScheduledMailActions` usage. Use
 `MailActions::schedule()->moveTo(...)` instead of static move factories.
 Use `Contact::getData()` for profile fields and `getStorage()` for files.
-Replace SQL conversation scopes with current contact data and fresh
-`AiMail::getHistory()`.
+Replace history preparation and `getHistory()/loadPrevious()` with
+`$mail->mailbox->search()/open()/extractAttachment()`. `MailAnalyzer` and
+`MailSummary` are removed. `AiMail` uses `AiContextTrait` and represents a
+mailbox reference; it is no longer an eagerly loaded `AiContent`. Generated
+`AiMailDraft` remains content and exposes explicit `draft()/send()` scheduling.
 
 Existing databases are neither read nor deleted. Verify contact data and
 documents in their authoritative stores before separately removing an old

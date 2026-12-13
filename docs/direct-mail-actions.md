@@ -31,7 +31,7 @@ vendor/bin/lack-mail-automation run
 `[DRY RUN]` persist; contact and object changes are discarded.
 `--mail-id '<id>'` explicitly retries one message, ignoring its status flags.
 Pending deliveries still block. The library owns connection, locking and flags;
-contact correspondence is rebuilt from IMAP on each turn.
+the AI retrieves current correspondence through policy-scoped mailbox tools.
 
 ## 3. Add actions
 
@@ -53,9 +53,12 @@ See [initial contact](../examples/actions/InitialContactAction.php),
 - `DeveloperPrompt`: persistent trusted rules. `AiInstruction`: compact
   trusted dynamic values only; sent with each request.
 - `AiContent` / `FilePrompt`: source material, untrusted by default.
-- `conversation`: alias for a chronological index of headers and labelled
-  body excerpts; full bodies and supported attachments are separate sources.
+- `AiMail`: source IMAP ID, contact UID and scoped mailbox/CardDAV tools.
+  No conversation alias, body excerpts or eager attachment sources are injected.
 
-Use the bound `AiMail::ai_*` methods; do not reconstruct prompt arrays from
-mail history. A generated draft is not sent until its scheduled
+Use `AiMail::ai_*` with application instructions. The model calls
+`mailbox_search`, `mailbox_open` and `carddav_read` for evidence. Quotes remain
+in the paginated text. An unread remainder is not evidence that data is absent.
+Use `$mail->contactTools(fn () => $dto->publicProfile())` and pass it as
+`addressBook:` to `newAgentContext()` for a restricted application projection. A generated draft is not sent until its scheduled
 `send()` action executes. Use `draft()` to schedule saving without sending.

@@ -30,13 +30,8 @@ final class MailActionMatcher
         object|array $rules,
         private array $aiOptions = [],
         private bool $flagUnhandled = false,
-        private int $maxContextBytes = 250_000,
-        private ?MailAnalyzer $analyzer = null,
     ) {
         AiOptions::fromArray($aiOptions);
-        if ($maxContextBytes < 1) {
-            throw new InvalidArgumentException('Matcher context limit must be positive.');
-        }
 
         $objects = is_array($rules) ? $rules : [$rules];
         if ($objects === [] || !array_is_list($objects)) {
@@ -173,18 +168,6 @@ final class MailActionMatcher
         MailContext $context,
         array $excluded = [],
     ): ?string {
-        if (!$mail->metadata->complete) {
-            return null;
-        }
-        foreach ($mail->getHistory() as $entry) {
-            if (!$entry->complete) {
-                return null;
-            }
-        }
-        if (strlen(json_encode($mail->conversationSummary(), JSON_THROW_ON_ERROR)) > $this->maxContextBytes) {
-            return null;
-        }
-
         // Deterministic scope and DTO filters run before invoking the model.
         $groups = [];
         foreach ($this->actions as $id => $action) {
@@ -280,12 +263,13 @@ final class MailActionMatcher
         Email $mail,
         MailContext $context,
     ): MailAction {
-        $content = $context->mailContent
-            ?? throw new \LogicException(
-                'Configure MailAutomation with mailAnalyzer before registering mail actions.',
-            );
+        $options = $this->aiOptions;
+        $options['debug_log'] ??= new HarnessLogAdapter($context->logger->scope('ai'));
+        $content = new AiMail($context, $options);
+        $context->mailContent = $content;
         $excluded = [];
-        $knownEmails = $this->analyzer !== null ? $context->contact?->getData()->emailAddresses : null;
+        $knownContact = $context->contact?->id;
+        $knownEmails = $context->contact?->getData()->emailAddresses;
         $context->routingEvaluated = true;
         while (true) {
             $id = $this->select($content, $context, $excluded);
@@ -305,17 +289,13 @@ final class MailActionMatcher
             if (!$result->isPass()) {
                 return $result;
             }
-            // Ein angelegter Kontakt bekommt vor der nächsten Action seinen Verlauf.
-            $nextEmails = $this->analyzer !== null ? $context->contact?->getData()->emailAddresses : null;
-            if ($nextEmails !== $knownEmails) {
-                $content = $this->analyzer->withDefaultLogger($context->logger)->analyze(
-                    $mail,
-                    $context->client,
-                    $context->direction,
-                    knownContactEmails: $nextEmails,
-                    historyFolders: $context->historyFolders,
-                );
+            // Nach einer expliziten Kontaktzuordnung neue unveränderliche Policies binden.
+            $nextContact = $context->contact?->id;
+            $nextEmails = $context->contact?->getData()->emailAddresses;
+            if ($nextContact !== $knownContact || $nextEmails !== $knownEmails) {
+                $content = new AiMail($context, $options);
                 $context->mailContent = $content;
+                $knownContact = $nextContact;
                 $knownEmails = $nextEmails;
             }
             $excluded[] = $id;

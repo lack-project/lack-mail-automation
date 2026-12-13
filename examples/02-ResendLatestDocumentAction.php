@@ -7,8 +7,9 @@ use Lack\MailAutomation\Content\AiMail;
 use Lack\MailAutomation\Content\AiMailDraft;
 use Lack\MailAutomation\MailAction;
 use Lack\MailAutomation\MailActions;
+use Phore\MailClient\MailboxFolder;
 
-// Additional action: copy this file into the actionsDirectory from 01-bootstrap.php.
+// Copy into the actionsDirectory configured by 01-bootstrap.php.
 #[OnMailAction(
     condition: 'The contact explicitly asks for a copy of the most recent PDF we sent them.',
     priority: 200,
@@ -19,35 +20,50 @@ final class ResendLatestDocumentAction
 {
     public function __invoke(AiMail $mail): MailAction
     {
-        $replyTo = array_map(
-            static fn ($address): string => strtolower($address->getAddress()),
-            $mail->getOriginalMail()->replyTo(),
-        );
         if (count($mail->from) !== 1
-            || ($replyTo !== [] && $replyTo !== [strtolower($mail->from[0])])) {
+            || ($mail->replyTo !== [] && $mail->replyTo !== $mail->from)) {
             return MailActions::actionRequired();
         }
 
-        // History is chronological and freshly read from IMAP, including other subjects.
-        // Drafts never count as sent documents.
-        foreach (array_reverse($mail->getHistory()) as $previous) {
-            if ($previous->direction !== 'outgoing') {
-                continue;
-            }
-            $attachmentIds = array_column($previous->attachments, 'id');
-            foreach ($mail->getConversationAttachments() as $document) {
-                if ($document->contentType === 'application/pdf'
-                    && in_array($document->getId(), $attachmentIds, true)) {
-                    return (new AiMailDraft(
-                        source: $mail,
-                        markdown: 'Hier ist das zuletzt versendete PDF noch einmal.',
-                        mode: AiMailDraft::MODE_REPLY,
-                    ))->attach($document)->draft();
+        // Search all matching header pages; fetch only the selected PDF afterwards.
+        $latest = null;
+        $cursor = '';
+        do {
+            $page = $mail->mailbox->search(
+                folder: $mail->context->client->folder(MailboxFolder::Sent),
+                from: [$mail->context->client->fromAddress()->getAddress()],
+                recipients: $mail->from,
+                cursor: $cursor,
+            );
+            foreach ($page['messages'] as $message) {
+                $pdfs = array_values(array_filter(
+                    $message['attachments'],
+                    static fn (array $attachment): bool => $attachment['mediaType'] === 'application/pdf',
+                ));
+                if ($pdfs === []) {
+                    continue;
+                }
+                if ($message['date'] === null || count($pdfs) !== 1) {
+                    return MailActions::actionRequired();
+                }
+                $date = new DateTimeImmutable($message['date']);
+                if ($latest === null || $date > $latest['date']) {
+                    $latest = ['date' => $date, 'message' => $message['id'], 'attachment' => $pdfs[0]['id']];
+                } elseif ($date == $latest['date']) {
+                    return MailActions::actionRequired();
                 }
             }
+            $cursor = $page['nextCursor'] ?? '';
+        } while ($page['hasMore']);
+        if ($latest === null) {
+            return MailActions::actionRequired();
         }
 
-        // There is no actual sent PDF to copy; ask a human instead of generating one.
-        return MailActions::actionRequired();
+        $resource = $mail->mailbox->extractAttachment($latest['message'], $latest['attachment']);
+        return (new AiMailDraft(
+            source: $mail,
+            markdown: 'Hier ist das zuletzt versendete PDF noch einmal.',
+            mode: AiMailDraft::MODE_REPLY,
+        ))->attach($mail->extractedDocument($resource['resource']['resourceId']))->draft();
     }
 }

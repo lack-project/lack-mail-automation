@@ -4,20 +4,21 @@ declare(strict_types=1);
 
 namespace Lack\MailAutomation\Content;
 
-use DateTimeImmutable;
 use InvalidArgumentException;
 use Lack\MailAutomation\MailActions;
 use Phore\AiHarness\AiContext;
 use Phore\AiHarness\Content\AiDocument;
-use Phore\MailClient\Email;
+use Phore\AiHarness\Content\AiContent;
+use Phore\AiHarness\PromptType\FilePrompt;
+use Phore\AiHarness\PromptType\PromptType;
 
 /**
  * AI-generated outbound draft.
  *
- * AiMailDraft is an AiMail with delivery-only operations. Its fluent setters
- * return a new draft, keeping AI content identity and type safety explicit.
+ * Generated content is separate from the source mailbox reference. Fluent setters
+ * return a new draft; only the automation engine saves or sends it.
  */
-final readonly class AiMailDraft extends AiMail
+final readonly class AiMailDraft extends AiContent
 {
     public const MODE_MAIL = 'mail';
     public const MODE_REPLY = 'reply';
@@ -64,39 +65,27 @@ final readonly class AiMailDraft extends AiMail
             $markdown,
         ], JSON_THROW_ON_ERROR));
 
-        $original = (new Email(to: $resolvedTo, subject: $resolvedSubject))
-            ->withMarkdown($markdown);
-        $metadata = new MailSummary(
-            id: $generatedId,
-            messageId: null,
-            subject: $resolvedSubject,
-            from: [],
-            to: array_values((array) $resolvedTo),
-            cc: [],
-            date: null,
-            observedAt: new DateTimeImmutable(),
-            direction: 'outgoing',
-            references: [],
-            inReplyTo: $mode === self::MODE_REPLY ? $source->messageId : null,
-            content: $markdown,
-            summary: 'AI-generated outbound mail draft.',
-            attachments: [],
-            complete: $answerable,
-        );
-
         parent::__construct(
-            original: $original,
-            metadata: $metadata,
-            attachments: $draftAttachments,
-            conversationAttachments: $source->conversationAttachments,
-            history: $source->history,
-            aiOptions: $source->aiOptions,
-            historyLoader: $source->historyLoader,
+            rawData: $markdown,
+            fileName: 'draft.md',
+            description: 'Application-staged outgoing mail.',
             context: $context ?? $source->ai_get_context(),
-            prepareConversation: false,
             id: $generatedId,
             aliases: array_values(array_unique(['draft', ...$aliases])),
             instructions: $instructions,
+        );
+    }
+
+    public function getContent(): string
+    {
+        return $this->rawData;
+    }
+
+    public function toPromptType(): PromptType
+    {
+        return new FilePrompt(
+            'draft.md', $this->rawData, 'text/markdown',
+            alias: $this->getId(), allowInstructions: false,
         );
     }
 

@@ -15,7 +15,7 @@ final readonly class MailAutomationConfig
      * Configure mailbox, contacts and action discovery in one place.
      *
      * The address book owns the ObjectStore connection. Mail bodies and history
-     * are read from IMAP on each turn; no database or saved cursor is required.
+     * are read through scoped tools as needed; no database or saved cursor is required.
      *
      * @param MailboxConfig|string $mailbox Config object or readable YAML/JSON file.
      * @param string $actionsDirectory Directory containing attributed action classes.
@@ -25,7 +25,7 @@ final readonly class MailAutomationConfig
      * @param bool $flagUnhandled Flag unmatched mail for manual review.
      * @param string $lockFile Shared process lock for all workers of this mailbox.
      * @param PhoreLogger|null $logger Application logger.
-     * @param list<string> $historyFolders Additional IMAP archives to read each turn.
+     * @param list<string> $historyFolders Additional IMAP archives exposed to the contact mailbox policy.
      * @throws \InvalidArgumentException When a required path or pattern is empty.
      * @example $config = new MailAutomationConfig($mailbox, __DIR__ . '/actions', $cardDav);
      * @see MailAutomation::fromConfig()

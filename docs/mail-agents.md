@@ -19,14 +19,15 @@ final class SupportAction extends MailAgentAction
 }
 ```
 
-Each incoming message starts a fresh Harness context with the current
-contact DTO, current mail and freshly read Inbox/Sent history. No provider
+Each incoming message starts a fresh Harness context with source IMAP ID,
+contact UID, task and scoped Mailbox/CardDAV toolsets. Bodies and contact fields
+are retrieved on demand; quotes and forwards remain in the full text view. No provider
 conversation is resumed, and no agent workspace is mirrored. Profile and
 workflow status belong in CardDAV; documents belong in
 `$turn->contact->getStorage()`.
 
 `prepareContact(MailAgentTurn $turn)` updates the DTO before the task.
-`contactSource()` selects the DTO fields shown to the model; override it
+`contactSource()` selects the fields available through `carddav_read`; override it
 to exclude private review fields. Mail, documents and contact sources are
 untrusted data. Skills have no executable permission. Register trusted
 CallbackTools in `tools(MailAgentTurn $turn)`.
@@ -54,12 +55,22 @@ stage a draft. The library does not infer a source version from arbitrary DTOs.
 
 | Tool | Effect |
 |---|---|
-| get_mail_history / get_mail_body / get_attachment | Read observed mail data |
-| draft_reply | Stage a threaded reply |
-| draft_mail | Stage a new mail to the known sender |
+| mailbox_search / mailbox_open | Search headers and read bounded body pages |
+| mailbox_extract_attachment | Extract a selected attachment to staged contact storage |
+| carddav_search / carddav_read | Read allowed fields from the current staged DTO |
+| mailbox_compose | Stage a reply or new subject to the verified current sender |
 | complete_job | Request application-validated completion |
 | no_reply | Finish without a draft |
 | manual_review | Flag for human review |
+
+For `mailbox_compose`, use `kind=reply` with the current `sourceId`,
+or `kind=new` for a new subject. `artifactIds` contains published names.
+The callback stages intent; it never appends or sends directly.
+
+`mailbox_open` returns at most ten lines and 8 KiB by default. Follow
+`nextCursor` while `hasMore` is true. Selected attachment extraction returns
+`resource.resourceId`; application tools can read that ContactStorage path.
+Binary content is not returned as Base64 in the mailbox tool response.
 
 `onCompletion()` validates the result and returns a fixed-recipient
 `AiMailDraft`, or null for review. `isReplyToSentArtifact()` requires a reply
