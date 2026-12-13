@@ -69,8 +69,12 @@ final readonly class MailActionExecutor
                 } else {
                     $this->sender->send($draft);
                     $logger->info('Action     Message sent');
-                    if ($this->client->isAutomatic('answered')) {
+                    if ($type === 'sendReply' || ($type === 'sendAiMailDraft'
+                        && $item['args'][0]->mode === AiMailDraft::MODE_REPLY)) {
                         $current = $this->client->markAnswered($current);
+                    } elseif ($type === 'sendAiMailDraft'
+                        && $item['args'][0]->mode === AiMailDraft::MODE_FORWARD) {
+                        $current = $this->client->markForwarded($current);
                     }
                 }
                 continue;

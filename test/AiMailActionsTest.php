@@ -174,6 +174,10 @@ final class AiMailActionsTest extends TestCase
         self::assertSame('reply-1', $draft->getId());
         self::assertContains('ersteAntwort', $draft->getAliases());
         self::assertContains('draft', $draft->getAliases());
+        $detached = $draft->withContext();
+        self::assertSame($draft->getId(), $detached->getId());
+        self::assertFalse($detached->ai_get_context()->hasToolSet(MailboxToolSet::class));
+        self::assertTrue($draft->ai_get_context()->hasToolSet(MailboxToolSet::class));
 
         $action = $draft->send();
 

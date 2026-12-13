@@ -393,6 +393,7 @@ final class MailAutomationTest extends TestCase
         self::assertTrue($report->successful());
         self::assertSame(1, $report->draftsCreated);
         self::assertCount(1, $transport->messages['Drafts']);
+        self::assertNotContains('\\Answered', $transport->messages['INBOX'][12]);
         $transport->select('Drafts');
         $draft = (new MailClient($transport, 'test-account', from: 'me@example.org'))->peek(
             (new \Phore\MailClient\Internal\Reference(
@@ -619,6 +620,7 @@ final class MailAutomationTest extends TestCase
         self::assertNotNull($sender->sent);
         self::assertStringStartsWith('Sent answer', $sender->sent->body()->markdown());
         self::assertCount(0, $transport->messages['Drafts']);
+        self::assertContains('\\Answered', $transport->messages['INBOX'][13]);
 
         $objects = [];
         $this->objectStore->walk(static function (ObjectStoreObject $object) use (&$objects): bool {

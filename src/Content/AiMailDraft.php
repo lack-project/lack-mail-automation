@@ -197,10 +197,6 @@ final readonly class AiMailDraft extends AiContent
         ?AiContext $context = null,
         ?string $id = null,
     ): static {
-        if ($context !== null && $context->getContentById($id ?? $this->getId()) !== null) {
-            $context = $this->source->ai_get_context();
-        }
-
         return new self(
             source: $this->source,
             markdown: $rawData,
@@ -213,7 +209,7 @@ final readonly class AiMailDraft extends AiContent
             aliases: $this->getAliases(),
             instructions: $this->getInstructions(),
             draftAttachments: $this->draftAttachments,
-            context: $context ?? $this->source->ai_get_context(),
+            context: $context ?? new AiContext(),
         );
     }
 }

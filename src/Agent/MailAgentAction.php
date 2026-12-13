@@ -133,7 +133,7 @@ abstract class MailAgentAction
             'Open the current incoming message through mailbox_open. Read the contact through '
             . 'carddav_read and search actual Inbox/Sent correspondence only as needed. '
             . 'Follow pagination before making claims that require complete evidence. '
-            . 'Use mailbox_compose with kind=reply and the current messageId for a reply, '
+            . 'Use mailbox_compose with kind=reply and sourceId=source.json.messageId for a reply, '
             . 'or kind=new for a new subject. artifactIds contains published artifact names. '
             . 'Human-edited Sent copies are authoritative; contact DTO changes use application tools.',
             ['max_callback_rounds' => 40],
